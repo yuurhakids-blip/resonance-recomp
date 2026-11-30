@@ -229,11 +229,13 @@ public:
         if (!ensure_target(image, extent, format)) return;
 
         const uint32_t serial = in->touch_controls_serial.load(std::memory_order_acquire);
-        if (!drawn_ || !shown_ || serial != last_serial_) {
+        const uint32_t layout_serial = in->touch_layout_serial.load(std::memory_order_acquire);
+        if (!drawn_ || !shown_ || serial != last_serial_ || layout_serial != last_layout_serial_) {
             draw_cpu(*in, extent);
             upload(cmd);
             drawn_ = true;
             last_serial_ = serial;
+            last_layout_serial_ = layout_serial;
         }
         shown_ = true;
         render(cmd, image, extent);
@@ -255,6 +257,8 @@ public:
         drawn_ = false;
         shown_ = false;
         last_serial_ = 0;
+        last_layout_serial_ = 0;
+        loaded_layout_serial_ = 0;
         overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
@@ -575,12 +579,20 @@ private:
         return true;
     }
 
+    void refresh_config(NnsdkInput& in) {
+        const uint32_t serial = in.touch_layout_serial.load(std::memory_order_acquire);
+        if (serial == loaded_layout_serial_) return;
+        load_layout_config(layout_config_path().c_str(), config_);
+        loaded_layout_serial_ = serial;
+    }
+
     void draw_cpu(NnsdkInput& in, VkExtent2D extent) {
+        refresh_config(in);
         std::fill(cpu_.begin(), cpu_.end(), 0);
         const float sx = static_cast<float>(overlay_w_) / extent.width;
         const float sy = static_cast<float>(overlay_h_) / extent.height;
         const float s = std::min(sx, sy);
-        const Layout l = make_layout(static_cast<float>(extent.width), static_cast<float>(extent.height));
+        const Layout l = make_layout(static_cast<float>(extent.width), static_cast<float>(extent.height), &config_);
         Canvas cv(cpu_.data(), static_cast<int>(overlay_w_), static_cast<int>(overlay_h_), srgb_);
         const auto X = [&](float v) { return v * sx; };
         const auto Y = [&](float v) { return v * sy; };
@@ -689,7 +701,7 @@ private:
         VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
 
-        const Layout l = make_layout(static_cast<float>(extent.width), static_cast<float>(extent.height));
+        const Layout l = make_layout(static_cast<float>(extent.width), static_cast<float>(extent.height), &config_);
         VkRect2D scissors[kMaxScissor];
         int count = 0;
         const auto add = [&](int control) {
@@ -725,6 +737,8 @@ private:
     VkExtent2D screen_extent_{};
     uint32_t overlay_w_ = 0, overlay_h_ = 0;
     uint32_t last_serial_ = 0;
+    uint32_t last_layout_serial_ = 0, loaded_layout_serial_ = 0;
+    LayoutConfig config_;
     VkImageLayout overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     VkRenderPass render_pass_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;

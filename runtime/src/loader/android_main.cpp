@@ -256,6 +256,16 @@ std::atomic<int32_t> g_touch_sticks[4] = {};
 TouchPointer g_touch_pointers[kMaxTouchPointers];
 int64_t g_last_gamepad_check_ns = 0;
 
+// Disposición editable desde el panel: el loader mueve los controles con un dedo y los escala con dos. Se guarda en
+// <datos>/touch_layout.txt y el presentador vuelve a leerlo cuando sube touch_layout_serial.
+nnsdk::touch::LayoutConfig g_touch_layout_cfg;
+struct LayoutEditor {
+    int control = nnsdk::touch::kNone;
+    int32_t pointer = -1, second = -1;
+    float px = 0, py = 0, qx = 0, qy = 0, pinch0 = 0, scale0 = 1;
+};
+LayoutEditor g_layout_editor;
+
 int64_t now_ns() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -375,10 +385,72 @@ void latch_touch(uint64_t bit) {
     g_input.latched_until_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec + 60'000'000;  // ~4 frames
 }
 
+float window_w(android_app* app) {
+    return app && app->window ? static_cast<float>(ANativeWindow_getWidth(app->window)) : 1920.0f;
+}
+float window_h(android_app* app) {
+    return app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f;
+}
+
 nnsdk::touch::Layout touch_layout(android_app* app) {
-    const float w = app && app->window ? static_cast<float>(ANativeWindow_getWidth(app->window)) : 1920.0f;
-    const float h = app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f;
-    return nnsdk::touch::make_layout(w, h);
+    return nnsdk::touch::make_layout(window_w(app), window_h(app), &g_touch_layout_cfg);
+}
+
+void save_touch_layout() {
+    const std::string path = nnsdk::touch::layout_config_path();
+    if (nnsdk::touch::save_layout_config(path.c_str(), g_touch_layout_cfg)) {
+        g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
+        printf("[entrada] disposición táctil guardada: %s\n", path.c_str());
+        fflush(stdout);
+    }
+}
+
+void reset_layout_editor() { g_layout_editor = LayoutEditor{}; }
+
+float editor_pinch() {
+    const auto& e = g_layout_editor;
+    return std::sqrt((e.px - e.qx) * (e.px - e.qx) + (e.py - e.qy) * (e.py - e.qy));
+}
+
+void layout_edit_down(android_app* app, int32_t id, float x, float y) {
+    const int c = nnsdk::touch::nearest_control(touch_layout(app), x, y, std::max(140.0f, window_h(app) * 0.10f));
+    if (c < 0) return;
+    if (g_layout_editor.pointer < 0) {
+        g_layout_editor.control = c;
+        g_layout_editor.pointer = id;
+        g_layout_editor.px = x;
+        g_layout_editor.py = y;
+        nnsdk::touch::set_control_center(g_touch_layout_cfg, c, x, y, window_w(app), window_h(app));
+        save_touch_layout();
+    } else if (g_layout_editor.second < 0 && id != g_layout_editor.pointer) {
+        g_layout_editor.second = id;
+        g_layout_editor.qx = x;
+        g_layout_editor.qy = y;
+        g_layout_editor.pinch0 = std::max(20.0f, editor_pinch());
+        g_layout_editor.scale0 = g_touch_layout_cfg.e[c].scale;
+    }
+}
+
+void layout_edit_move(android_app* app, int32_t id, float x, float y) {
+    auto& e = g_layout_editor;
+    if (e.control < 0) return;
+    if (id == e.pointer) {
+        e.px = x, e.py = y;
+        nnsdk::touch::set_control_center(g_touch_layout_cfg, e.control, x, y, window_w(app), window_h(app));
+    } else if (id == e.second) {
+        e.qx = x, e.qy = y;
+        if (e.pinch0 > 0.0f)
+            g_touch_layout_cfg.e[e.control].scale =
+                nnsdk::touch::clip_scale(e.scale0 * editor_pinch() / e.pinch0);
+    } else {
+        return;
+    }
+    save_touch_layout();
+}
+
+void layout_edit_up(int32_t id) {
+    auto& e = g_layout_editor;
+    if (id == e.pointer || id == e.second) reset_layout_editor();
 }
 
 TouchPointer* find_pointer(int32_t id) {
@@ -923,6 +995,8 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                                   : ((AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
                                      AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
         const bool panel = g_input.hud_panel_open.load(std::memory_order_acquire) != 0;
+        const bool editing = g_input.touch_layout_edit.load(std::memory_order_acquire) != 0;
+        if (!editing && (g_layout_editor.pointer >= 0 || g_layout_editor.second >= 0)) reset_layout_editor();
         if (panel && virtual_active()) clear_virtual(true);
 
         if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
@@ -930,6 +1004,17 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
             const int32_t width = app && app->window ? ANativeWindow_getWidth(app->window) : 1920;
             const bool edge = x >= static_cast<float>(width - kEdgePixels);
+            // El borde derecho sigue siendo del panel incluso editando: así se puede volver a abrir para salir.
+            if (edge && !hud_pointer()) {
+                hud_down(id, x, y);
+                g_edge_touch_ns = AMotionEvent_getEventTime(event);
+                g_edge_pointer_id = id;
+                return 1;
+            }
+            if (editing && !panel) {
+                layout_edit_down(app, id, x, y);
+                return 1;
+            }
             if (!panel && g_touch_shown.load(std::memory_order_relaxed)) {
                 const int control = nnsdk::touch::hit(touch_layout(app), x, y);
                 if (control >= 0) {
@@ -944,11 +1029,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                     return 1;
                 }
             }
-            if (edge && !hud_pointer()) {
-                hud_down(id, x, y);
-                g_edge_touch_ns = AMotionEvent_getEventTime(event);
-                g_edge_pointer_id = id;
-            } else if (!panel) {
+            if (!panel) {
                 game_touch_down(app, id, x, y);  // dedo para el juego, no para los controles ni el HUD
             } else if (!hud_pointer()) {
                 hud_down(id, x, y);
@@ -959,9 +1040,14 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (action == AMOTION_EVENT_ACTION_MOVE) {
             const int32_t count = AMotionEvent_getPointerCount(event);
             for (int32_t i = 0; i < count; i++) {
-                TouchPointer* p = find_pointer(AMotionEvent_getPointerId(event, i));
-                if (!p) continue;
+                const int32_t id = AMotionEvent_getPointerId(event, i);
+                TouchPointer* p = find_pointer(id);
                 const float x = AMotionEvent_getX(event, i), y = AMotionEvent_getY(event, i);
+                if (editing && !panel) {
+                    layout_edit_move(app, id, x, y);
+                    continue;
+                }
+                if (!p) continue;
                 if (p->control == kGameTouchOwner)
                     game_touch_move(app, p->slot, x, y);
                 else if (p->control == nnsdk::touch::kLeftStick || p->control == nnsdk::touch::kRightStick)
@@ -990,6 +1076,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                 }
                 *p = {};
             }
+            if (editing && !panel) layout_edit_up(id);
             if (id == g_edge_pointer_id) {
                 g_edge_touch_ns = 0;
                 g_edge_pointer_id = -1;
@@ -998,6 +1085,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         }
 
         if (action == AMOTION_EVENT_ACTION_CANCEL) {
+            if (editing) reset_layout_editor();
             if (TouchPointer* p = hud_pointer()) hud_end(AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0), 2);
             clear_virtual(true);
             for (auto& p : g_touch_pointers) p = {};
@@ -1193,6 +1281,10 @@ void android_main(android_app* app) {
     }
     g_touch_enabled = access((g_data + "/sin_touch").c_str(), F_OK) != 0;
     printf("[entrada] sin_touch: %s\n", g_touch_enabled ? "no" : "sí");
+    const std::string layout_file = nnsdk::touch::layout_config_path();
+    if (nnsdk::touch::load_layout_config(layout_file.c_str(), g_touch_layout_cfg))
+        printf("[entrada] disposición táctil cargada: %s\n", layout_file.c_str());
+    g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
     fflush(stdout);
     update_touch_controls(app);
 

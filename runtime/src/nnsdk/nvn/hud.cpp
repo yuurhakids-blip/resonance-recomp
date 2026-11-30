@@ -462,10 +462,11 @@ private:
     // Las filas del panel, en orden: el contador de FPS siempre; el modo TV si el port lo tiene; cambiar de carpeta si
     // la app tiene pantalla de inicio; y en las APKs publicadas, guardar reporte, los avisos de versión y, si hay una
     // versión nueva, descargarla.
-    enum RowId { kRowFps, kRowTv, kRowFolder, kRowReport, kRowUpdates, kRowDownload };
+    enum RowId { kRowFps, kRowLayout, kRowTv, kRowFolder, kRowReport, kRowUpdates, kRowDownload };
     int rows(RowId* out) const {
         int n = 0;
         out[n++] = kRowFps;
+        if (has_touch_controls()) out[n++] = kRowLayout;
         if (has_tv()) out[n++] = kRowTv;
         if (has_setup()) out[n++] = kRowFolder;
         if (published_app()) {
@@ -479,6 +480,11 @@ private:
     static bool has_tv() {
         static const bool tv = getenv("NIER_TV_MODE") != nullptr;
         return tv;
+    }
+    // Los controles táctiles existen salvo que el jugador haya puesto <datos>/sin_touch.
+    static bool has_touch_controls() {
+        static const bool no_touch = access(data_file("sin_touch").c_str(), F_OK) == 0;
+        return !no_touch;
     }
     // <datos>/<name>.
     static std::string data_file(const char* name) {
@@ -538,6 +544,7 @@ private:
                         RowId ids[8];
                         if (row >= 0 && row < rows(ids)) {
                             if (ids[row] == kRowFps) set_hidden(!hidden_);
+                            else if (ids[row] == kRowLayout) set_layout_edit(!layout_edit());
                             else if (ids[row] == kRowTv) set_tv(!tv_);
                             else if (ids[row] == kRowFolder) set_choose_folder(!choose_folder_);
                             else if (ids[row] == kRowReport) start_report();
@@ -550,6 +557,19 @@ private:
             }
         }
         if (panel_open_ && now - touched_at_ > kPanelIdleNs) set_panel(false, now);
+    }
+    bool layout_edit() const {
+        NnsdkInput* in = nnsdk::host().input;
+        return in && in->touch_layout_edit.load(std::memory_order_acquire) != 0;
+    }
+    // El editor necesita la pantalla entera: cerramos el panel para que el loader reciba los dedos y pueda mover los
+    // controles. El mismo gesto del borde derecho lo vuelve a abrir para salir del editor.
+    void set_layout_edit(bool on) {
+        if (NnsdkInput* in = nnsdk::host().input)
+            in->touch_layout_edit.store(on ? 1 : 0, std::memory_order_release);
+        panel_dirty_ = true;
+        set_panel(false, 0);
+        NVN_LOG("hud: editor de controles %s\n", on ? "activado" : "desactivado");
     }
     void set_hidden(bool hidden) {
         hidden_ = hidden;
@@ -946,6 +966,8 @@ private:
             bool on;
         };
         const Row all[] = {{"CONTADOR DE FPS", "FPS COUNTER", nullptr, nullptr, !hidden_},
+                           {"EDITAR CONTROLES", "EDIT CONTROLS", "ARRASTRA PARA MOVER, PIZCA PARA ESCALAR",
+                            "DRAG TO MOVE, PINCH TO RESIZE", layout_edit()},
                            {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
                            {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_}};
         RowId ids[8];

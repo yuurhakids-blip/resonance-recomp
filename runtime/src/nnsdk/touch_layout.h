@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace nnsdk::touch {
 
@@ -45,7 +48,23 @@ struct Layout {
     Rect l{}, zl{}, r{}, zr{}, minus{}, plus{};
 };
 
-inline Layout make_layout(float w, float h) {
+// Configuración editable del jugador: una entrada por control, en coordenadas normalizadas (0..1) y escala.
+// x < 0 significa "usa el sitio de fábrica" (para no depender del tamaño de pantalla al guardar).
+struct LayoutEntry {
+    float x = -1.0f, y = -1.0f, scale = 1.0f;
+};
+struct LayoutConfig {
+    LayoutEntry e[kCount];
+};
+
+inline const char* control_name(int id) {
+    static const char* names[kCount] = {"left_stick", "right_stick", "face_a", "face_b", "face_x", "face_y",
+                                        "shoulder_l", "shoulder_zl", "shoulder_r", "shoulder_zr", "minus", "plus",
+                                        "dpad_up", "dpad_down", "dpad_left", "dpad_right"};
+    return id >= 0 && id < kCount ? names[id] : "";
+}
+
+inline Layout default_layout(float w, float h) {
     Layout l;
     l.w = w;
     l.h = h;
@@ -180,6 +199,131 @@ inline Rect bounds(const Layout& l, int control, float margin = 4.0f) {
         }
         default: return {};
     }
+}
+
+inline float clip01(float v) { return std::clamp(v, 0.0f, 1.0f); }
+inline float clip_scale(float v) { return std::clamp(v, 0.55f, 2.0f); }
+
+inline void control_center(const Layout& l, int id, float& x, float& y) {
+    switch (id) {
+        case kLeftStick: x = l.left_stick.x; y = l.left_stick.y; break;
+        case kRightStick: x = l.right_stick.x; y = l.right_stick.y; break;
+        case kFaceA: case kFaceB: case kFaceX: case kFaceY: {
+            const Circle& c = l.face[id - kFaceA]; x = c.x; y = c.y; break;
+        }
+        case kDpadUp: case kDpadDown: case kDpadLeft: case kDpadRight: {
+            const Circle& c = l.dpad[id - kDpadUp]; x = c.x; y = c.y; break;
+        }
+        case kShoulderL: x = l.l.x + l.l.w * 0.5f; y = l.l.y + l.l.h * 0.5f; break;
+        case kShoulderZL: x = l.zl.x + l.zl.w * 0.5f; y = l.zl.y + l.zl.h * 0.5f; break;
+        case kShoulderR: x = l.r.x + l.r.w * 0.5f; y = l.r.y + l.r.h * 0.5f; break;
+        case kShoulderZR: x = l.zr.x + l.zr.w * 0.5f; y = l.zr.y + l.zr.h * 0.5f; break;
+        case kMinus: x = l.minus.x + l.minus.w * 0.5f; y = l.minus.y + l.minus.h * 0.5f; break;
+        case kPlus: x = l.plus.x + l.plus.w * 0.5f; y = l.plus.y + l.plus.h * 0.5f; break;
+        default: x = 0; y = 0; break;
+    }
+}
+
+// Aplica la configuración del jugador encima del layout de fábrica. La configuración guarda centros normalizados,
+// así que sobrevive a cambios de resolución y a la barra de la cámara del POCO.
+inline Layout make_layout(float w, float h, const LayoutConfig* cfg) {
+    Layout l = default_layout(w, h);
+    if (!cfg) return l;
+    const auto circle = [&](Circle& c, int id) {
+        const LayoutEntry& e = cfg->e[id];
+        if (e.x >= 0.0f) c.x = e.x * w;
+        if (e.y >= 0.0f) c.y = e.y * h;
+        c.r = std::clamp(c.r * e.scale, 12.0f, std::max(140.0f, h * 0.22f));
+    };
+    const auto rect = [&](Rect& r, int id) {
+        LayoutEntry& e = cfg->e[id];
+        const float cx = (e.x >= 0.0f ? e.x * w : r.x + r.w * 0.5f);
+        const float cy = (e.y >= 0.0f ? e.y * h : r.y + r.h * 0.5f);
+        r.w = std::clamp(r.w * e.scale, 32.0f, w * 0.42f);
+        r.h = std::clamp(r.h * e.scale, 24.0f, h * 0.22f);
+        r.x = cx - r.w * 0.5f;
+        r.y = cy - r.h * 0.5f;
+    };
+    circle(l.left_stick, kLeftStick);
+    circle(l.right_stick, kRightStick);
+    for (int i = 0; i < 4; i++) circle(l.face[i], kFaceA + i);
+    for (int i = 0; i < 4; i++) circle(l.dpad[i], kDpadUp + i);
+    rect(l.l, kShoulderL);
+    rect(l.zl, kShoulderZL);
+    rect(l.r, kShoulderR);
+    rect(l.zr, kShoulderZR);
+    rect(l.minus, kMinus);
+    rect(l.plus, kPlus);
+    return l;
+}
+
+inline Layout make_layout(float w, float h) { return make_layout(w, h, nullptr); }
+
+inline std::string layout_config_path() {
+    const char* d = getenv("NIER_DATA");
+    return std::string(d ? d : "/sdcard/NieR") + "/touch_layout.txt";
+}
+
+inline bool load_layout_config(const char* path, LayoutConfig& cfg) {
+    cfg = LayoutConfig{};
+    FILE* f = fopen(path, "re");
+    if (!f) return false;
+    char line[256];
+    bool any = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        int id = -1;
+        float x = 0, y = 0, s = 1;
+        if (sscanf(line, "%d %f %f %f", &id, &x, &y, &s) != 4) continue;
+        if (id < 0 || id >= kCount) continue;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(s)) continue;
+        cfg.e[id].x = clip01(x);
+        cfg.e[id].y = clip01(y);
+        cfg.e[id].scale = clip_scale(s);
+        any = true;
+    }
+    fclose(f);
+    return any;
+}
+
+inline bool save_layout_config(const char* path, const LayoutConfig& cfg) {
+    FILE* f = fopen(path, "we");
+    if (!f) return false;
+    const Layout base = default_layout(1280, 720);
+    fprintf(f, "# Controles tactiles: id x y escala (x e y normalizados, 0..1). Se edita desde el panel.\n");
+    for (int i = 0; i < kCount; i++) {
+        float x = cfg.e[i].x, y = cfg.e[i].y;
+        if (x < 0.0f || y < 0.0f) control_center(base, i, x, y);
+        fprintf(f, "%2d %.6f %.6f %.4f  # %s\n", i, clip01(x / 1280.0f), clip01(y / 720.0f),
+                clip_scale(cfg.e[i].scale), control_name(i));
+    }
+    fclose(f);
+    return true;
+}
+
+inline void set_control_center(LayoutConfig& cfg, int id, float nx, float ny, float w, float h) {
+    if (id < 0 || id >= kCount) return;
+    cfg.e[id].x = clip01(nx / w);
+    cfg.e[id].y = clip01(ny / h);
+}
+
+inline void scale_control(LayoutConfig& cfg, int id, float factor) {
+    if (id < 0 || id >= kCount) return;
+    cfg.e[id].scale = clip_scale(cfg.e[id].scale * factor);
+}
+
+// Para el editor: control más cercano al dedo, con un margen generoso (los pulgares no son precisos).
+inline int nearest_control(const Layout& l, float x, float y, float max_dist = 180.0f) {
+    int best = kNone;
+    float best_d = max_dist * max_dist;
+    for (int i = 0; i < kCount; i++) {
+        float cx = 0, cy = 0;
+        control_center(l, i, cx, cy);
+        const float dx = x - cx, dy = y - cy;
+        const float d = dx * dx + dy * dy;
+        if (d < best_d) best_d = d, best = i;
+    }
+    return best;
 }
 
 }  // namespace nnsdk::touch

@@ -94,6 +94,9 @@ may stutter while its shaders are translated and compiled; they are cached for t
   soon as a USB/Bluetooth controller is seen and come back when it is disconnected. While the settings panel is open,
   touches go to the panel instead of the game. Create `sin_touch` in the game folder to disable the pad and use touch
   only for the panel.
+- **Edit the layout.** *Edit controls* in the settings panel closes the panel and enters the editor: drag a control with
+  one finger to move it, or use two fingers on it to pinch and resize. Every change is saved to `touch_layout.txt` in the
+  game folder and applied immediately. Swipe in from the right edge again and tap the switch to leave the editor.
 - **Settings panel.** Swipe in from the right edge of the screen (the system's back gesture, the one that shows an arrow)
   and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered), *TV mode* and *Change
   folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
@@ -120,6 +123,7 @@ at start-up.
 | `sin_avisos_version` | Turns the update notices off: no request to GitHub (the same switch as in the settings panel). |
 | `con_barras_sistema` | Keeps Android's navigation and status bars on screen. By default the app hides them while the game runs (swipe in from an edge to bring them up for a moment). Read when the game window gets focus. |
 | `sin_touch` | Disables the on-screen pad. Touch is then used only for the settings panel (and the system back gesture). Read at start-up. |
+| `touch_layout.txt` | Positions and sizes of the on-screen controls, written by the *Edit controls* switch. Delete it to go back to the default layout. |
 | `botones_xbox`, `botones_retro` | Force the face buttons to be read by position (`botones_xbox`) or by name (`botones_retro`) if a controller comes out swapped. |
 | `registro` | Verbose log (line by line) plus a watchdog that prints the game's stack if it hangs. Slower: for debugging. |
 
@@ -197,6 +201,10 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   derecho de la pantalla sale un panel de ajustes, con el interruptor del contador de FPS, el del modo TV y el de volver
   a elegir la carpeta. Ese borde queda libre de controles; con el panel abierto, los dedos van al panel, no al juego. Con
   la carpeta ya elegida, la app abre el juego directamente.
+- En el panel está *Editar controles*: al activarlo se cierra el panel; arrastra un control con un dedo para moverlo o usa
+   dos dedos sobre él para hacerlo más grande o más pequeño. Cada cambio se guarda en `touch_layout.txt` dentro de la
+   carpeta del juego y se aplica al instante. Desliza de nuevo desde el borde derecho y toca el interruptor para salir.
+   Si borras `touch_layout.txt`, vuelve la disposición original.
 - En GitHub Actions, el flujo **build apk** compila la APK en cada push a `main` y deja el artefacto
   `resonanceport-<commit>` con la APK y su SHA-256; las etiquetas `v*` publican una release firmada.
 - En ese panel también está *Guardar reporte*: el log, una captura del momento en que abriste el panel e información del

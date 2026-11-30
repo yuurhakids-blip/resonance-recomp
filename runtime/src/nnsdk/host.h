@@ -48,6 +48,10 @@ struct NnsdkInput {
     std::atomic<int32_t> touch_sticks[4] = {};     // sticks virtuales, igual que sticks[], solo para dibujar
     // El loader no procesa los controles táctiles mientras el panel del HUD está abierto (lo escribe nvn/hud.cpp).
     std::atomic<uint32_t> hud_panel_open{0};
+    // Editor de disposición desde el panel: el loader mueve/escala controles en vez de pulsarlos y guarda
+    // <datos>/touch_layout.txt. El presentador recarga el archivo cuando cambia touch_layout_serial.
+    std::atomic<uint32_t> touch_layout_edit{0};
+    std::atomic<uint32_t> touch_layout_serial{0};
     // Pantalla táctil del juego (nn::hid::GetTouchScreenState), como en nx2androidX: los dedos que no caen en un
     // control ni en el HUD se publican aquí en coordenadas de la consola. hid_touch_serial sube con cada cambio.
     std::atomic<uint32_t> hid_touch_count{0};
