@@ -484,34 +484,61 @@ void update_stick(android_app* app, int control, float x, float y) {
 // ¿Hay algún mando conectado? InputDevice.getDeviceIds() + getSources() desde Java. Se pregunta una vez por segundo;
 // el evento de un mando también la dispara, para que los controles desaparezcan en cuanto se toca uno.
 bool gamepad_connected(ANativeActivity* activity) {
-    // Se llama siempre desde el hilo de android_main (pump/on_input), que ya tiene el JNIEnv de la actividad. Usar
-    // GetEnv/AttachCurrentThread aquí podía dejar la excepción pendiente —o desconectar el hilo— en algunas versiones.
+    // FindClass() desde este hilo puede fallar/crashar en algunos JNI: partimos del propio objeto NativeActivity y
+    // subimos por getSystemService("input"), obteniendo las clases con GetObjectClass(). Así no dependemos del
+    // classloader del hilo ni de AttachCurrentThread.
     JNIEnv* env = activity ? activity->env : nullptr;
-    printf("[entrada] JNI: actividad %p env %p\n", static_cast<void*>(activity), static_cast<void*>(env));
+    jobject activity_obj = activity ? activity->clazz : nullptr;
+    printf("[entrada] JNI: actividad %p objeto %p env %p\n", static_cast<void*>(activity),
+           static_cast<void*>(activity_obj), static_cast<void*>(env));
     fflush(stdout);
-    if (!env) return false;
+    if (!env || !activity_obj) return false;
     auto clear = [&]() {
         if (env->ExceptionCheck()) env->ExceptionClear();
     };
+    clear();  // por si quedó una excepción de hide_system_bars/take_over
+
     bool found = false;
-    jclass cls = env->FindClass("android/view/InputDevice");
-    printf("[entrada] JNI: clase InputDevice %p\n", static_cast<void*>(cls));
+    jclass activity_class = env->GetObjectClass(activity_obj);
+    printf("[entrada] JNI: clase actividad %p\n", static_cast<void*>(activity_class));
     fflush(stdout);
-    if (!cls) {
+    if (!activity_class) {
         clear();
         return false;
     }
-    jmethodID get_ids = env->GetStaticMethodID(cls, "getDeviceIds", "()[I");
+    jmethodID get_service = env->GetMethodID(activity_class, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
     clear();
-    jmethodID get = env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;");
-    clear();
-    jmethodID get_sources = env->GetMethodID(cls, "getSources", "()I");
-    clear();
-    printf("[entrada] JNI: metodos %p %p %p\n", static_cast<void*>(get_ids), static_cast<void*>(get),
-           static_cast<void*>(get_sources));
+    printf("[entrada] JNI: getSystemService %p\n", static_cast<void*>(get_service));
     fflush(stdout);
-    if (get_ids && get && get_sources) {
-        jintArray ids = static_cast<jintArray>(env->CallStaticObjectMethod(cls, get_ids));
+    if (!get_service) {
+        env->DeleteLocalRef(activity_class);
+        return false;
+    }
+
+    jstring service_name = env->NewStringUTF("input");
+    clear();
+    jobject manager = env->CallObjectMethod(activity_obj, get_service, service_name);
+    clear();
+    env->DeleteLocalRef(service_name);
+    env->DeleteLocalRef(activity_class);
+    printf("[entrada] JNI: InputManager %p\n", static_cast<void*>(manager));
+    fflush(stdout);
+    if (!manager) return false;
+
+    jclass manager_class = env->GetObjectClass(manager);
+    if (!manager_class) {
+        clear();
+        env->DeleteLocalRef(manager);
+        return false;
+    }
+    jmethodID get_ids = env->GetMethodID(manager_class, "getDeviceIds", "()[I");
+    clear();
+    jmethodID get = env->GetMethodID(manager_class, "getDevice", "(I)Landroid/view/InputDevice;");
+    clear();
+    printf("[entrada] JNI: metodos manager %p %p\n", static_cast<void*>(get_ids), static_cast<void*>(get));
+    fflush(stdout);
+    if (get_ids && get) {
+        jintArray ids = static_cast<jintArray>(env->CallObjectMethod(manager, get_ids));
         clear();
         printf("[entrada] JNI: dispositivos %p\n", static_cast<void*>(ids));
         fflush(stdout);
@@ -521,11 +548,16 @@ bool gamepad_connected(ANativeActivity* activity) {
             env->GetIntArrayRegion(ids, 0, n, list.data());
             clear();
             for (jint id : list) {
-                jobject device = env->CallStaticObjectMethod(cls, get, id);
+                jobject device = env->CallObjectMethod(manager, get, id);
                 clear();
                 if (!device) continue;
-                const jint sources = env->CallIntMethod(device, get_sources);
+                jclass device_class = env->GetObjectClass(device);
                 clear();
+                jmethodID get_sources = device_class ? env->GetMethodID(device_class, "getSources", "()I") : nullptr;
+                clear();
+                const jint sources = get_sources ? env->CallIntMethod(device, get_sources) : 0;
+                clear();
+                if (device_class) env->DeleteLocalRef(device_class);
                 env->DeleteLocalRef(device);
                 if ((sources & AINPUT_SOURCE_GAMEPAD) || (sources & AINPUT_SOURCE_JOYSTICK)) {
                     found = true;
@@ -535,7 +567,8 @@ bool gamepad_connected(ANativeActivity* activity) {
             env->DeleteLocalRef(ids);
         }
     }
-    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(manager_class);
+    env->DeleteLocalRef(manager);
     return found;
 }
 
