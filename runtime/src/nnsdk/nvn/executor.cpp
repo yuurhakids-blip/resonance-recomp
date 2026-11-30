@@ -11904,8 +11904,17 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
         const int64_t gpu = static_cast<int64_t>(frame_gpu_ns_.load(std::memory_order_relaxed) * (fps60 ? gpu_clock_ratio() : 1.0));
         // Para dejar el nivel 2 (y volver a él) y para dejar el 1 (y volver a él). A 30 fps no hay sitio que ganar con el
         // intermedio: los mismos límites en los dos, del 2 se pasa al 0 y vuelta.
-        const int64_t off_ns[2] = {fps60 ? kFullOffNs60 : kFsrOffNs, fps60 ? kRcasOffNs60 : kFsrOffNs};
-        const int64_t on_ns[2] = {fps60 ? kFullOnNs60 : kFsrOnNs, fps60 ? kRcasOnNs60 : kFsrOnNs};
+        // POCO X3 Pro (Adreno 640): menos margen que en la 650, así que el FSR entero se quita antes y el RCAS aguanta
+        // menos. La resolución dinámica ya baja antes en ese perfil; aquí se evita además pagar dos pasadas de más.
+        const bool low = nvn::low_end_device();
+        const int64_t full_off = low ? 6'500'000 : kFullOffNs60;
+        const int64_t full_on = low ? 5'000'000 : kFullOnNs60;
+        const int64_t rcas_off = low ? 10'000'000 : kRcasOffNs60;
+        const int64_t rcas_on = low ? 8'500'000 : kRcasOnNs60;
+        const int64_t off30 = low ? 22'000'000 : kFsrOffNs;
+        const int64_t on30 = low ? 19'000'000 : kFsrOnNs;
+        const int64_t off_ns[2] = {fps60 ? full_off : off30, fps60 ? rcas_off : off30};
+        const int64_t on_ns[2] = {fps60 ? full_on : on30, fps60 ? rcas_on : on30};
         const int before = fsr_level_;
         const bool down = fsr_level_ > 0 && gpu > off_ns[2 - fsr_level_];
         const bool up = fsr_level_ < 2 && gpu < on_ns[1 - fsr_level_];

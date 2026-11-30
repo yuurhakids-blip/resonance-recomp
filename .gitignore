@@ -10,6 +10,7 @@ work/
 third_party/
 build/
 *.apk
+*.spv
 *.jks
 *.keystore
 __pycache__/

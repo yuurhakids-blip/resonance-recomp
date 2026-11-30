@@ -1,10 +1,12 @@
 <p align="center"><img src="docs/icon.png" width="128" alt=""></p>
 
-# Final Fantasy Resonance port for Retroid Pocket 5 & Flip 2
+# Final Fantasy Resonance port for Retroid Pocket 5 & Flip 2 (with touch controls for POCO X3 Pro)
 
-**Made for the Adreno 650.** A native Android port of the console version of **Final Fantasy Resonance**, built exclusively for the
-**Retroid Pocket 5** and the **Retroid Pocket Flip 2** (Snapdragon 865), from **your own copy** of the game. The game's
-own ARM64 code runs directly on the device's CPU, while this project reimplements the parts of the console it talks to.
+**Made for the Adreno 650, with a conservative profile for the Adreno 640.** A native Android port of the console version of
+**Final Fantasy Resonance**, built for the **Retroid Pocket 5** and the **Retroid Pocket Flip 2** (Snapdragon 865) and with a
+lower-end profile for the **POCO X3 Pro 6/128** (Snapdragon 860), from **your own copy** of the game. The game's own ARM64 code
+runs directly on the device's CPU, while this project reimplements the parts of the console it talks to. On phones the game
+can also be played with the **on-screen controls**; they disappear as soon as a physical controller is connected.
 
 > **Free, unofficial fan project.** Not affiliated with, endorsed or sponsored by the console maker or
 > Square Enix. All trademarks belong to their owners. This repository contains **no game code and no game assets**. To use
@@ -21,9 +23,10 @@ later areas may still show problems.
   background instead of freezing the game. They are cached, so it happens once.
 - **TV mode** is in the settings panel but has not been tested with this game: it renders at a higher resolution and may
   not hold 30 fps.
+- **On-screen controls** and the POCO X3 Pro profile are new: they are built in, but have not been tested on a phone yet.
 - Not tied to one game version: it was prepared with 1.0.1 and other versions are accepted with a notice.
 
-## Why only the Retroid Pocket 5 and Flip 2
+## Why the Retroid Pocket 5 / Flip 2, and the POCO X3 Pro profile
 
 This port was written for one chip, the **Snapdragon 865 with its Adreno 650 GPU**, and tuned to its limits instead of
 trying to run everywhere:
@@ -45,6 +48,11 @@ trying to run everywhere:
 Developed and tested on the **Retroid Pocket Flip 2** (Android 13). The **Retroid Pocket 5** has the same chip, memory and
 driver, so it should behave the same. Other Snapdragon 865 / Adreno 650 devices might work but are untested; devices
 with other GPUs (other Adreno generations, Mali, PowerVR…) are not supported.
+
+The **POCO X3 Pro 6/128** is detected at start-up (`ro.product.model` / `ro.product.device`) and gets
+`NIER_LOW_END=1`: dynamic resolution reacts sooner, full FSR is dropped earlier and the optional frame generation is
+reduced. It uses the same **on-screen controls** as any touch-only device. It is a conservative profile, not a promise of
+the same frame rate as the Retroid.
 
 ## What you need
 
@@ -80,6 +88,12 @@ may stutter while its shaders are translated and compiled; they are cached for t
   does what the button in that same place does on the game's original console: B at the bottom, A on the right, X on top,
   Y on the left. You can change the mode from the quick settings while the game is running. Any other controller, over
   USB or Bluetooth (a DualSense, for example), is read by position too: its bottom button is B.
+- **On-screen controls.** On a phone (or whenever there is no physical controller) a translucent pad appears: two sticks,
+  the face buttons, the shoulders, the D-pad and the system menu. The left stick and D-pad are on the left, the right
+  stick and face buttons on the right; the rightmost strip stays free for Android's back gesture. The controls vanish as
+  soon as a USB/Bluetooth controller is seen and come back when it is disconnected. While the settings panel is open,
+  touches go to the panel instead of the game. Create `sin_touch` in the game folder to disable the pad and use touch
+  only for the panel.
 - **Settings panel.** Swipe in from the right edge of the screen (the system's back gesture, the one that shows an arrow)
   and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered), *TV mode* and *Change
   folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
@@ -105,6 +119,7 @@ at start-up.
 | `sin_fps` | Hides the FPS counter (the same switch as in the settings panel). |
 | `sin_avisos_version` | Turns the update notices off: no request to GitHub (the same switch as in the settings panel). |
 | `con_barras_sistema` | Keeps Android's navigation and status bars on screen. By default the app hides them while the game runs (swipe in from an edge to bring them up for a moment). Read when the game window gets focus. |
+| `sin_touch` | Disables the on-screen pad. Touch is then used only for the settings panel (and the system back gesture). Read at start-up. |
 | `botones_xbox`, `botones_retro` | Force the face buttons to be read by position (`botones_xbox`) or by name (`botones_retro`) if a controller comes out swapped. |
 | `registro` | Verbose log (line by line) plus a watchdog that prints the game's stack if it hangs. Slower: for debugging. |
 
@@ -142,6 +157,10 @@ pass `KEYSTORE=… KS_PASS=…`. For development, `tools/apk.sh` builds, install
 adb and prints its log. The Python scripts in `tools/` are analysis helpers that work on your own extracted files in
 `work/` (ignored by git).
 
+GitHub Actions builds the same APK on every push to `main` and on pull requests: **Actions → build apk → latest run**.
+The `resonanceport-<commit>` artifact contains the APK and its SHA-256. Tagged `v*` builds use `release.yml` to publish
+a signed release; old **build** artifacts are kept for 14 days. Third-party sources are cached between runs.
+
 ## Support
 
 Everything here is free and stays free: every build is public and the same for everyone, and donations do not unlock
@@ -167,13 +186,19 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
 - Descarga la APK de [Releases](https://github.com/IamWilmar/resonance-recomp/releases/latest) e instálala. Copia esas carpetas al
   dispositivo, abre la app, dale el permiso de archivos, elige la carpeta y pulsa *Iniciar juego*.
   Las partidas y la caché de shaders se guardan en esa misma carpeta.
-- Hecho exclusivamente para la Retroid Pocket 5 y la Retroid Pocket Flip 2 (Snapdragon 865, Adreno 650): todo está
-  ajustado a ese chip y a sus límites (30 fps fijos con presupuesto de 33 ms por frame, ~2,7 GB de memoria libre, núcleos
-  grandes para el juego). Probado en la Flip 2.
+- Hecho para la Retroid Pocket 5 y la Retroid Pocket Flip 2 (Snapdragon 865, Adreno 650): todo está ajustado a ese chip y
+  a sus límites (30 fps fijos con presupuesto de 33 ms por frame, ~2,7 GB de memoria libre, núcleos grandes para el juego).
+  Probado en la Flip 2. El POCO X3 Pro 6/128 se detecta solo y entra en un perfil más conservador (baja antes la
+  resolución y quita antes el FSR completo y el frame generado); es una ayuda, no la misma fluidez que la Retroid.
 - Los botones quedan donde están en la consola original del juego en los dos modos del mando de la Retroid (Xbox y
-  Retro), y cualquier otro mando, por USB o Bluetooth, se lee por posición. Deslizando un dedo desde el borde derecho de
-  la pantalla sale un panel de ajustes, con el interruptor del contador de FPS, el del modo TV y el de volver a elegir la
-  carpeta. Con la carpeta ya elegida, la app abre el juego directamente.
+  Retro), y cualquier otro mando, por USB o Bluetooth, se lee por posición. Sin mando conectado aparecen unos controles
+  táctiles semitransparentes (dos sticks, cruceta, botones, hombros y menú); se esconden en cuanto se conecta un mando y vuelven al
+  desconectarlo. Si creas un archivo `sin_touch` en la carpeta del juego, no aparecen. Deslizando un dedo desde el borde
+  derecho de la pantalla sale un panel de ajustes, con el interruptor del contador de FPS, el del modo TV y el de volver
+  a elegir la carpeta. Ese borde queda libre de controles; con el panel abierto, los dedos van al panel, no al juego. Con
+  la carpeta ya elegida, la app abre el juego directamente.
+- En GitHub Actions, el flujo **build apk** compila la APK en cada push a `main` y deja el artefacto
+  `resonanceport-<commit>` con la APK y su SHA-256; las etiquetas `v*` publican una release firmada.
 - En ese panel también está *Guardar reporte*: el log, una captura del momento en que abriste el panel e información del
   aparato van a `reports/` dentro de la carpeta del juego, sin enviarse a ningún sitio; para avisar de un fallo, abre un
   [issue](https://github.com/IamWilmar/resonance-recomp/issues) y adjúntalos. Y los *avisos de versión* (encendidos de serie): al

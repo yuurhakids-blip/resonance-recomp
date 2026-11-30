@@ -1,0 +1,755 @@
+// Controles táctiles en pantalla (ver touch.h). La CPU dibuja una superficie RGBA premultiplicada y un pase Vulkan
+// transparente la compone sobre el frame; el scissor limita el pase a la caja de cada control (en una pantalla 20:9 el
+// pase completo costaría más de lo que parece). Solo se redibuja la superficie cuando el loader avisa de un cambio.
+
+#include "nnsdk/nvn/touch.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "nnsdk/host.h"
+#include "nnsdk/nvn/font5x7.h"
+#include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/shaders/touch_spirv.h"
+#include "nnsdk/nvn/vk.h"
+#include "nnsdk/runtime.h"
+#include "nnsdk/touch_layout.h"
+
+namespace nvn::touch {
+namespace {
+
+using namespace nnsdk::touch;
+
+constexpr int kStaging = 8;  // anillo de staging: el upload cambia poco, pero con LSFG hay varios frames en vuelo
+constexpr int kMaxScissor = 20;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu
+
+struct Color {
+    uint8_t r, g, b, a;
+};
+
+constexpr Color kStickBase{12, 15, 22, 92};
+constexpr Color kStickEdge{205, 212, 230, 135};
+constexpr Color kKnob{220, 226, 242, 150};
+constexpr Color kKnobEdge{250, 252, 255, 205};
+constexpr Color kKnobActive{82, 174, 255, 225};
+constexpr Color kKnobEdgeActive{235, 247, 255, 235};
+constexpr Color kButtonFill{12, 15, 22, 155};
+constexpr Color kButtonPressed{72, 102, 160, 220};
+constexpr Color kButtonEdge{220, 226, 240, 180};
+constexpr Color kButtonPressedEdge{250, 252, 255, 235};
+constexpr Color kText{245, 247, 252, 235};
+constexpr Color kTextDark{10, 12, 18, 235};
+constexpr Color kFace[4] = {
+    {232, 74, 74, 235},   // A
+    {246, 206, 74, 235},  // B
+    {82, 142, 246, 235},  // X
+    {82, 206, 112, 235},  // Y
+};
+
+uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
+    const VkPhysicalDeviceMemoryProperties& m = vk()->memory;
+    for (uint32_t k = 0; k < m.memoryTypeCount; k++)
+        if ((bits & (1u << k)) && (m.memoryTypes[k].propertyFlags & props) == props) return k;
+    return UINT32_MAX;
+}
+
+bool supported_format(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB ||
+           f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+bool is_srgb(VkFormat f) { return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB; }
+
+void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
+                   VkAccessFlags src_access, VkAccessFlags dst_access, VkPipelineStageFlags src_stage,
+                   VkPipelineStageFlags dst_stage) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = src_access;
+    b.dstAccessMask = dst_access;
+    b.oldLayout = old_layout;
+    b.newLayout = new_layout;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+// Lienzo RGBA premultiplicado. Si el swapchain es sRGB, los colores se convierten a lineal antes de premultiplicar: el
+// hardware vuelve a codificarlos al escribir y el resultado no sale lavado.
+class Canvas {
+public:
+    Canvas(uint8_t* data, int w, int h, bool srgb) : data_(data), w_(w), h_(h), srgb_(srgb) {}
+
+    void circle(float cx, float cy, float r, Color c) {
+        if (r <= 0) return;
+        const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 1)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 1)));
+        const int x1 = std::min(w_ - 1, static_cast<int>(std::ceil(cx + r + 1)));
+        const int y1 = std::min(h_ - 1, static_cast<int>(std::ceil(cy + r + 1)));
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                const float dx = (x + 0.5f) - cx, dy = (y + 0.5f) - cy;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                const float cov = std::clamp(r + 0.5f - d, 0.0f, 1.0f);
+                if (cov > 0) put(x, y, c, static_cast<int>(std::lround(c.a * cov)));
+            }
+        }
+    }
+
+    void ring(float cx, float cy, float r, float thickness, Color c) {
+        const float inner = r - std::max(1.0f, thickness);
+        const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 1)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 1)));
+        const int x1 = std::min(w_ - 1, static_cast<int>(std::ceil(cx + r + 1)));
+        const int y1 = std::min(h_ - 1, static_cast<int>(std::ceil(cy + r + 1)));
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                const float dx = (x + 0.5f) - cx, dy = (y + 0.5f) - cy;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                const float outer = std::clamp(r + 0.5f - d, 0.0f, 1.0f);
+                const float inner_cov = inner > 0 ? std::clamp(inner + 0.5f - d, 0.0f, 1.0f) : 0.0f;
+                const float cov = std::max(0.0f, outer - inner_cov);
+                if (cov > 0) put(x, y, c, static_cast<int>(std::lround(c.a * cov)));
+            }
+        }
+    }
+
+    void round_rect(float x, float y, float w, float h, float radius, Color c) {
+        if (w <= 0 || h <= 0) return;
+        radius = std::clamp(radius, 0.0f, std::min(w, h) * 0.5f);
+        const float cx = x + w * 0.5f, cy = y + h * 0.5f;
+        const float hx = w * 0.5f - radius, hy = h * 0.5f - radius;
+        const int x0 = std::max(0, static_cast<int>(std::floor(x - 1)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(y - 1)));
+        const int x1 = std::min(w_ - 1, static_cast<int>(std::ceil(x + w + 1)));
+        const int y1 = std::min(h_ - 1, static_cast<int>(std::ceil(y + h + 1)));
+        for (int yy = y0; yy <= y1; yy++) {
+            for (int xx = x0; xx <= x1; xx++) {
+                const float dx = std::max(std::abs((xx + 0.5f) - cx) - hx, 0.0f);
+                const float dy = std::max(std::abs((yy + 0.5f) - cy) - hy, 0.0f);
+                const float d = std::sqrt(dx * dx + dy * dy) - radius;
+                const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (cov > 0) put(xx, yy, c, static_cast<int>(std::lround(c.a * cov)));
+            }
+        }
+    }
+
+    void round_rect_border(float x, float y, float w, float h, float radius, float border, Color edge, Color fill) {
+        round_rect(x, y, w, h, radius, edge);
+        const float b = std::max(1.5f, border);
+        if (w > b * 2 && h > b * 2)
+            round_rect(x + b, y + b, w - b * 2, h - b * 2, std::max(0.0f, radius - b), fill);
+    }
+
+    void text(float x, float y, int scale, const char* s, Color c) {
+        if (scale < 1) scale = 1;
+        for (; s && *s; s++, x += 6.0f * scale) {
+            if (*s == ' ') continue;
+            const nvn::font::Glyph* glyph = nullptr;
+            for (const auto& g : nvn::font::kFont)
+                if (g.c == *s) {
+                    glyph = &g;
+                    break;
+                }
+            if (!glyph) continue;
+            for (int row = 0; row < 7; row++) {
+                for (int col = 0; col < 5; col++) {
+                    if (!(glyph->rows[row] & (1u << (4 - col)))) continue;
+                    const int gx = static_cast<int>(std::lround(x)) + col * scale;
+                    const int gy = static_cast<int>(std::lround(y)) + row * scale;
+                    for (int yy = 0; yy < scale; yy++)
+                        for (int xx = 0; xx < scale; xx++) put(gx + xx, gy + yy, c, c.a);
+                }
+            }
+        }
+    }
+
+    void text_center(float cx, float cy, int scale, const char* s, Color c) {
+        int chars = 0;
+        for (const char* p = s; p && *p; p++) chars++;
+        const float tw = chars ? chars * 6.0f * scale - scale : 0.0f;
+        const float th = 7.0f * scale;
+        text(cx - tw * 0.5f, cy - th * 0.5f, scale, s, c);
+    }
+
+private:
+    static int linear(int c) {
+        static const std::array<uint8_t, 256> table = [] {
+            std::array<uint8_t, 256> t{};
+            for (int i = 0; i < 256; i++) {
+                const float s = i / 255.0f;
+                const float l = s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+                t[i] = static_cast<uint8_t>(std::lround(std::clamp(l, 0.0f, 1.0f) * 255.0f));
+            }
+            return t;
+        }();
+        return table[c];
+    }
+
+    void put(int x, int y, Color c, int alpha) {
+        if (x < 0 || y < 0 || x >= w_ || y >= h_ || alpha <= 0) return;
+        if (alpha > 255) alpha = 255;
+        int r = c.r, g = c.g, b = c.b;
+        if (srgb_) {
+            r = linear(r);
+            g = linear(g);
+            b = linear(b);
+        }
+        const int inv = 255 - alpha;
+        uint8_t* p = data_ + (static_cast<size_t>(y) * w_ + x) * 4;
+        p[0] = static_cast<uint8_t>(std::min(255, r * alpha / 255 + p[0] * inv / 255));
+        p[1] = static_cast<uint8_t>(std::min(255, g * alpha / 255 + p[1] * inv / 255));
+        p[2] = static_cast<uint8_t>(std::min(255, b * alpha / 255 + p[2] * inv / 255));
+        p[3] = static_cast<uint8_t>(std::min(255, alpha + p[3] * inv / 255));
+    }
+
+    uint8_t* data_;
+    int w_, h_;
+    bool srgb_;
+};
+
+class Overlay {
+public:
+    void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format) {
+        if (failed_ || !vk() || !vk()->device) return;
+        NnsdkInput* in = nnsdk::host().input;
+        if (!in || !supported_format(format)) return;
+        const bool visible = in->touch_controls_visible.load(std::memory_order_acquire) != 0;
+        const bool panel = in->hud_panel_open.load(std::memory_order_acquire) != 0;
+        if (!visible || panel) {
+            shown_ = false;
+            return;
+        }
+        if (!ensure_target(image, extent, format)) return;
+
+        const uint32_t serial = in->touch_controls_serial.load(std::memory_order_acquire);
+        if (!drawn_ || !shown_ || serial != last_serial_) {
+            draw_cpu(*in, extent);
+            upload(cmd);
+            drawn_ = true;
+            last_serial_ = serial;
+        }
+        shown_ = true;
+        render(cmd, image, extent);
+    }
+
+    void reset() {
+        VkContext* c = vk();
+        if (!c || !c->device) {
+            destroy();
+            return;
+        }
+        vkDeviceWaitIdle(c->device);
+        destroy();
+        failed_ = false;
+        logged_ = false;
+        screen_extent_ = {};
+        format_ = VK_FORMAT_UNDEFINED;
+        srgb_ = false;
+        drawn_ = false;
+        shown_ = false;
+        last_serial_ = 0;
+        overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+
+private:
+    struct Buffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* data = nullptr;
+    };
+    struct Framebuffer {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    };
+
+    bool fail(const char* what) {
+        if (!logged_) {
+            logged_ = true;
+            NVN_LOG("controles táctiles: %s; se desactivan\n", what);
+        }
+        failed_ = true;
+        destroy();
+        return false;
+    }
+
+    void destroy() {
+        VkContext* c = vk();
+        if (!c || !c->device) return;
+        for (const Framebuffer& f : framebuffers_) {
+            if (f.framebuffer) vkDestroyFramebuffer(c->device, f.framebuffer, nullptr);
+            if (f.view) vkDestroyImageView(c->device, f.view, nullptr);
+        }
+        framebuffers_.clear();
+        if (pipeline_) vkDestroyPipeline(c->device, pipeline_, nullptr);
+        if (pipeline_layout_) vkDestroyPipelineLayout(c->device, pipeline_layout_, nullptr);
+        if (render_pass_) vkDestroyRenderPass(c->device, render_pass_, nullptr);
+        if (desc_pool_) vkDestroyDescriptorPool(c->device, desc_pool_, nullptr);
+        desc_pool_ = VK_NULL_HANDLE;
+        desc_set_ = VK_NULL_HANDLE;
+        if (set_layout_) vkDestroyDescriptorSetLayout(c->device, set_layout_, nullptr);
+        if (sampler_) vkDestroySampler(c->device, sampler_, nullptr);
+        if (overlay_view_) vkDestroyImageView(c->device, overlay_view_, nullptr);
+        if (overlay_) vkDestroyImage(c->device, overlay_, nullptr);
+        if (overlay_mem_) vkFreeMemory(c->device, overlay_mem_, nullptr);
+        for (Buffer& b : staging_) {
+            if (b.data) vkUnmapMemory(c->device, b.memory);
+            if (b.buffer) vkDestroyBuffer(c->device, b.buffer, nullptr);
+            if (b.memory) vkFreeMemory(c->device, b.memory, nullptr);
+            b = {};
+        }
+        pipeline_ = VK_NULL_HANDLE;
+        pipeline_layout_ = VK_NULL_HANDLE;
+        render_pass_ = VK_NULL_HANDLE;
+        set_layout_ = VK_NULL_HANDLE;
+        sampler_ = VK_NULL_HANDLE;
+        overlay_view_ = VK_NULL_HANDLE;
+        overlay_ = VK_NULL_HANDLE;
+        overlay_mem_ = VK_NULL_HANDLE;
+        overlay_w_ = overlay_h_ = 0;
+        std::vector<uint8_t>().swap(cpu_);
+        overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+        drawn_ = false;
+    }
+
+    bool ensure_target(VkImage image, VkExtent2D extent, VkFormat format) {
+        if (extent.width == 0 || extent.height == 0) return false;
+        if (format != format_ || extent.width != screen_extent_.width || extent.height != screen_extent_.height) {
+            reset();
+            screen_extent_ = extent;
+            format_ = format;
+            srgb_ = is_srgb(format);
+            if (!create_pipeline()) return false;
+            if (!create_overlay()) return false;
+        }
+        return framebuffer_for(image, extent);
+    }
+
+    bool create_pipeline() {
+        VkContext* c = vk();
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sli.bindingCount = 1;
+        sli.pBindings = &binding;
+        if (vkCreateDescriptorSetLayout(c->device, &sli, nullptr, &set_layout_) != VK_SUCCESS)
+            return fail("no pudo crear el descriptor set layout");
+
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &set_layout_;
+        if (vkCreatePipelineLayout(c->device, &pli, nullptr, &pipeline_layout_) != VK_SUCCESS)
+            return fail("no pudo crear el pipeline layout");
+
+        VkAttachmentDescription attachment{};
+        attachment.format = format_;
+        attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &color_ref;
+        VkSubpassDependency deps[2]{};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &attachment;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &subpass;
+        rpi.dependencyCount = 2;
+        rpi.pDependencies = deps;
+        if (vkCreateRenderPass(c->device, &rpi, nullptr, &render_pass_) != VK_SUCCESS)
+            return fail("no pudo crear el render pass");
+
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = VK_FILTER_LINEAR;
+        si.minFilter = VK_FILTER_LINEAR;
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.maxLod = 0.0f;
+        if (vkCreateSampler(c->device, &si, nullptr, &sampler_) != VK_SUCCESS) return fail("no pudo crear el sampler");
+
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 1;
+        dpi.pPoolSizes = &pool_size;
+        if (vkCreateDescriptorPool(c->device, &dpi, nullptr, &desc_pool_) != VK_SUCCESS)
+            return fail("no pudo crear el descriptor pool");
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = desc_pool_;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &set_layout_;
+        if (vkAllocateDescriptorSets(c->device, &dai, &desc_set_) != VK_SUCCESS)
+            return fail("no pudo crear el descriptor set");
+
+        VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = sizeof(kTouchVertSpv);
+        sm.pCode = kTouchVertSpv;
+        if (vkCreateShaderModule(c->device, &sm, nullptr, &vert) != VK_SUCCESS) return fail("no pudo crear el shader vertex");
+        sm.codeSize = sizeof(kTouchFragSpv);
+        sm.pCode = kTouchFragSpv;
+        if (vkCreateShaderModule(c->device, &sm, nullptr, &frag) != VK_SUCCESS) {
+            vkDestroyShaderModule(c->device, vert, nullptr);
+            return fail("no pudo crear el shader fragment");
+        }
+
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vert;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = frag;
+        stages[1].pName = "main";
+
+        VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo input_assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo viewport_state{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        viewport_state.viewportCount = 1;
+        viewport_state.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster.polygonMode = VK_POLYGON_MODE_FILL;
+        raster.cullMode = VK_CULL_MODE_NONE;
+        raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        raster.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState blend_attachment{};
+        blend_attachment.blendEnable = VK_TRUE;
+        blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+        blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+        blend_attachment.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend.attachmentCount = 1;
+        blend.pAttachments = &blend_attachment;
+        const VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic.dynamicStateCount = 2;
+        dynamic.pDynamicStates = dynamics;
+
+        VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gp.stageCount = 2;
+        gp.pStages = stages;
+        gp.pVertexInputState = &vertex_input;
+        gp.pInputAssemblyState = &input_assembly;
+        gp.pViewportState = &viewport_state;
+        gp.pRasterizationState = &raster;
+        gp.pMultisampleState = &multisample;
+        gp.pColorBlendState = &blend;
+        gp.pDynamicState = &dynamic;
+        gp.layout = pipeline_layout_;
+        gp.renderPass = render_pass_;
+        gp.subpass = 0;
+        const VkResult result = vkCreateGraphicsPipelines(c->device, VK_NULL_HANDLE, 1, &gp, nullptr, &pipeline_);
+        vkDestroyShaderModule(c->device, vert, nullptr);
+        vkDestroyShaderModule(c->device, frag, nullptr);
+        if (result != VK_SUCCESS) return fail("no pudo crear el pipeline");
+        return true;
+    }
+
+    bool create_overlay() {
+        VkContext* c = vk();
+        overlay_w_ = std::max(1u, screen_extent_.width / 2);
+        overlay_h_ = std::max(1u, screen_extent_.height / 2);
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {overlay_w_, overlay_h_, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(c->device, &ici, nullptr, &overlay_) != VK_SUCCESS) return fail("no pudo crear la imagen");
+
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(c->device, overlay_, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, nullptr, &overlay_mem_) != VK_SUCCESS ||
+            vkBindImageMemory(c->device, overlay_, overlay_mem_, 0) != VK_SUCCESS)
+            return fail("no pudo reservar la imagen");
+
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = overlay_;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(c->device, &vi, nullptr, &overlay_view_) != VK_SUCCESS) return fail("no pudo crear la vista");
+
+        const VkDeviceSize bytes = VkDeviceSize{overlay_w_} * overlay_h_ * 4;
+        for (Buffer& b : staging_) {
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = bytes;
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            if (vkCreateBuffer(c->device, &bi, nullptr, &b.buffer) != VK_SUCCESS) return fail("no pudo crear el staging");
+            VkMemoryRequirements br;
+            vkGetBufferMemoryRequirements(c->device, b.buffer, &br);
+            VkMemoryAllocateInfo bai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            bai.allocationSize = br.size;
+            bai.memoryTypeIndex = find_memory(br.memoryTypeBits,
+                                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (bai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &bai, nullptr, &b.memory) != VK_SUCCESS ||
+                vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS ||
+                vkMapMemory(c->device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.data) != VK_SUCCESS)
+                return fail("no pudo mapear el staging");
+        }
+        cpu_.assign(static_cast<size_t>(bytes), 0);
+
+        VkDescriptorImageInfo image_info{sampler_, overlay_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = desc_set_;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image_info;
+        vkUpdateDescriptorSets(c->device, 1, &write, 0, nullptr);
+        overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+        drawn_ = false;
+        return true;
+    }
+
+    bool framebuffer_for(VkImage image, VkExtent2D extent) {
+        for (const Framebuffer& f : framebuffers_)
+            if (f.image == image) return true;
+        VkContext* c = vk();
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = format_;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        if (vkCreateImageView(c->device, &vi, nullptr, &view) != VK_SUCCESS) return fail("no pudo crear la vista del swapchain");
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = render_pass_;
+        fi.attachmentCount = 1;
+        fi.pAttachments = &view;
+        fi.width = extent.width;
+        fi.height = extent.height;
+        fi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        if (vkCreateFramebuffer(c->device, &fi, nullptr, &fb) != VK_SUCCESS) {
+            vkDestroyImageView(c->device, view, nullptr);
+            return fail("no pudo crear el framebuffer");
+        }
+        framebuffers_.push_back({image, view, fb});
+        return true;
+    }
+
+    void draw_cpu(NnsdkInput& in, VkExtent2D extent) {
+        std::fill(cpu_.begin(), cpu_.end(), 0);
+        const float sx = static_cast<float>(overlay_w_) / extent.width;
+        const float sy = static_cast<float>(overlay_h_) / extent.height;
+        const float s = std::min(sx, sy);
+        const Layout l = make_layout(static_cast<float>(extent.width), static_cast<float>(extent.height));
+        Canvas cv(cpu_.data(), static_cast<int>(overlay_w_), static_cast<int>(overlay_h_), srgb_);
+        const auto X = [&](float v) { return v * sx; };
+        const auto Y = [&](float v) { return v * sy; };
+        const auto R = [&](float v) { return v * s; };
+        const int font = std::max(2, static_cast<int>(std::lround(3.0f * s)));
+
+        const uint64_t buttons = in.touch_buttons.load(std::memory_order_relaxed);
+        const int32_t lx = in.touch_sticks[0].load(std::memory_order_relaxed);
+        const int32_t ly = in.touch_sticks[1].load(std::memory_order_relaxed);
+        const int32_t rx = in.touch_sticks[2].load(std::memory_order_relaxed);
+        const int32_t ry = in.touch_sticks[3].load(std::memory_order_relaxed);
+
+        const auto stick = [&](const Circle& c, int32_t vx, int32_t vy) {
+            const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
+            const bool active = std::abs(vx) + std::abs(vy) > 4000;
+            cv.circle(cx, cy, r, kStickBase);
+            cv.ring(cx, cy, r, std::max(2.0f, r * 0.055f), kStickEdge);
+            const float kr = r * 0.42f;
+            const float travel = std::max(0.0f, r - kr - R(5.0f));
+            const float nx = std::clamp(vx / 32767.0f, -1.0f, 1.0f);
+            const float ny = std::clamp(-vy / 32767.0f, -1.0f, 1.0f);
+            const float kx = cx + nx * travel, ky = cy + ny * travel;
+            cv.circle(kx, ky, kr, active ? kKnobActive : kKnob);
+            cv.ring(kx, ky, kr, std::max(2.0f, kr * 0.08f), active ? kKnobEdgeActive : kKnobEdge);
+        };
+        stick(l.left_stick, lx, ly);
+        stick(l.right_stick, rx, ry);
+
+        const int face_ids[4] = {kFaceA, kFaceB, kFaceX, kFaceY};
+        const char* face_labels[4] = {"A", "B", "X", "Y"};
+        for (int i = 0; i < 4; i++) {
+            const Circle& c = l.face[i];
+            const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
+            const bool pressed = (buttons & npad_bit(face_ids[i])) != 0;
+            cv.circle(cx, cy, r, pressed ? kFace[i] : kButtonFill);
+            cv.ring(cx, cy, r, std::max(2.0f, r * 0.10f), pressed ? kButtonPressedEdge : kFace[i]);
+            cv.text_center(cx, cy, font, face_labels[i], pressed ? kTextDark : kText);
+        }
+
+        const int dpad_ids[4] = {kDpadUp, kDpadDown, kDpadLeft, kDpadRight};
+        const char* dpad_labels[4] = {"^", "v", "<", ">"};
+        for (int i = 0; i < 4; i++) {
+            const Circle& c = l.dpad[i];
+            const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
+            const bool pressed = (buttons & npad_bit(dpad_ids[i])) != 0;
+            cv.circle(cx, cy, r, pressed ? kButtonPressed : kButtonFill);
+            cv.ring(cx, cy, r, std::max(2.0f, r * 0.10f), pressed ? kButtonPressedEdge : kButtonEdge);
+            cv.text_center(cx, cy, font, dpad_labels[i], pressed ? kTextDark : kText);
+        }
+
+        const auto shoulder = [&](const Rect& r, const char* label, int id) {
+            const float x = X(r.x), y = Y(r.y), w = X(r.w), h = Y(r.h);
+            const bool pressed = (buttons & npad_bit(id)) != 0;
+            cv.round_rect_border(x, y, w, h, h * 0.32f, std::max(2.0f, h * 0.075f),
+                                 pressed ? kButtonPressedEdge : kButtonEdge, pressed ? kButtonPressed : kButtonFill);
+            cv.text_center(x + w * 0.5f, y + h * 0.5f, font, label, kText);
+        };
+        shoulder(l.l, "L", kShoulderL);
+        shoulder(l.zl, "ZL", kShoulderZL);
+        shoulder(l.r, "R", kShoulderR);
+        shoulder(l.zr, "ZR", kShoulderZR);
+        shoulder(l.minus, "-", kMinus);
+        shoulder(l.plus, "+", kPlus);
+    }
+
+    void upload(VkCommandBuffer cmd) {
+        const VkDeviceSize bytes = VkDeviceSize{overlay_w_} * overlay_h_ * 4;
+        Buffer& b = staging_[staging_next_];
+        staging_next_ = (staging_next_ + 1) % kStaging;
+        std::memcpy(b.data, cpu_.data(), static_cast<size_t>(bytes));
+        const bool first = overlay_layout_ == VK_IMAGE_LAYOUT_UNDEFINED;
+        image_barrier(cmd, overlay_, overlay_layout_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      first ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      first ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {overlay_w_, overlay_h_, 1};
+        vkCmdCopyBufferToImage(cmd, b.buffer, overlay_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        image_barrier(cmd, overlay_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        overlay_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    void render(VkCommandBuffer cmd, VkImage image, VkExtent2D extent) {
+        Framebuffer* fb = nullptr;
+        for (Framebuffer& f : framebuffers_)
+            if (f.image == image) {
+                fb = &f;
+                break;
+            }
+        if (!fb) return;
+        image_barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+
+        VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rp.renderPass = render_pass_;
+        rp.framebuffer = fb->framebuffer;
+        rp.renderArea = {{0, 0}, extent};
+        vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &desc_set_, 0, nullptr);
+        VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+
+        const Layout l = make_layout(static_cast<float>(extent.width), static_cast<float>(extent.height));
+        VkRect2D scissors[kMaxScissor];
+        int count = 0;
+        const auto add = [&](int control) {
+            if (count >= kMaxScissor) return;
+            const Rect r = bounds(l, control);
+            const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor(r.x)));
+            const int32_t y0 = std::max(0, static_cast<int32_t>(std::floor(r.y)));
+            const int32_t x1 = std::min(static_cast<int32_t>(extent.width), static_cast<int32_t>(std::ceil(r.x + r.w)));
+            const int32_t y1 = std::min(static_cast<int32_t>(extent.height), static_cast<int32_t>(std::ceil(r.y + r.h)));
+            if (x1 <= x0 || y1 <= y0) return;
+            scissors[count++] = {{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+        };
+        add(kLeftStick);
+        add(kRightStick);
+        for (int i = 0; i < 4; i++) add(kFaceA + i);
+        for (int i = 0; i < 4; i++) add(kDpadUp + i);
+        add(kShoulderL);
+        add(kShoulderZL);
+        add(kShoulderR);
+        add(kShoulderZR);
+        add(kMinus);
+        add(kPlus);
+        for (int i = 0; i < count; i++) {
+            vkCmdSetScissor(cmd, 0, 1, &scissors[i]);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+        vkCmdEndRenderPass(cmd);
+    }
+
+    bool failed_ = false, logged_ = false;
+    bool drawn_ = false, shown_ = false, srgb_ = false;
+    VkFormat format_ = VK_FORMAT_UNDEFINED;
+    VkExtent2D screen_extent_{};
+    uint32_t overlay_w_ = 0, overlay_h_ = 0;
+    uint32_t last_serial_ = 0;
+    VkImageLayout overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkRenderPass render_pass_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
+    VkSampler sampler_ = VK_NULL_HANDLE;
+    VkImage overlay_ = VK_NULL_HANDLE;
+    VkDeviceMemory overlay_mem_ = VK_NULL_HANDLE;
+    VkImageView overlay_view_ = VK_NULL_HANDLE;
+    Buffer staging_[kStaging];
+    int staging_next_ = 0;
+    std::vector<uint8_t> cpu_;
+    std::vector<Framebuffer> framebuffers_;
+};
+
+Overlay g_overlay;
+
+}  // namespace
+
+void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format) {
+    g_overlay.record(cmd, image, extent, format);
+}
+
+void reset() { g_overlay.reset(); }
+
+}  // namespace nvn::touch

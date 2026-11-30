@@ -24,6 +24,13 @@
 
 namespace nvn {
 
+// Perfil conservador para GPU más débiles que la Adreno 650 (de momento, el POCO X3 Pro 6/128: Adreno 640). El loader
+// lo enciende con NIER_LOW_END=1 antes de arrancar el juego. No es un interruptor en vivo: se lee una vez.
+inline bool low_end_device() {
+    static const bool low = std::getenv("NIER_LOW_END") != nullptr;
+    return low;
+}
+
 class LiveFlag {
 public:
     explicit LiveFlag(const char* name);

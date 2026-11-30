@@ -46,6 +46,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/vk.cpp
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp
+  src/nnsdk/nvn/touch.cpp
   src/nnsdk/nvn/fsr.cpp
   src/nnsdk/os.cpp
   src/nnsdk/vi.cpp

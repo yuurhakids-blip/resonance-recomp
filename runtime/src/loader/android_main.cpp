@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -32,6 +33,7 @@
 #include "loader/run.h"
 #include "nnsdk/host.h"
 #include "nnsdk/rutas.h"
+#include "nnsdk/touch_layout.h"
 
 namespace {
 
@@ -126,6 +128,7 @@ bool start_log_pipe() {
 }
 NnsdkInput g_input;
 uint64_t g_key_buttons = 0, g_axis_buttons = 0;
+int32_t g_phys_sticks[4] = {};  // sticks del mando físico; publish() les suma los virtuales
 
 // Bits de nn::hid::NpadButton.
 enum : uint64_t {
@@ -255,6 +258,23 @@ uint64_t g_auto_buttons = 0;  // DEPURACIÓN: autojuego (NIER_AUTOJUEGO)
 // El jugador tocó el mando físico: el autojuego se retira para siempre (las teclas que inyecta adb vienen del
 // dispositivo virtual, id < 0, y no cuentan).
 std::atomic<bool> g_player_took_over{false};
+
+// --- Controles táctiles en pantalla ---
+// Un dedo puede estar en un control, en el panel del HUD o no estar asignado (se ignoran los dedos que sobran). Todo lo
+// que publish() lee desde otros hilos es atómico; las tablas de dedos las toca solo el hilo de Android.
+constexpr int kHudOwner = -2;
+constexpr int kMaxTouchPointers = 16;
+struct TouchPointer {
+    int32_t id = -1;
+    int control = -1;  // nnsdk::touch::Control, kHudOwner o -1 (libre)
+};
+bool g_touch_enabled = true;  // <datos>/sin_touch, leído al arrancar; si existe, los controles no se muestran
+std::atomic<bool> g_touch_shown{false};
+std::atomic<uint64_t> g_touch_held{0}, g_touch_buttons{0};
+std::atomic<int32_t> g_touch_sticks[4] = {};
+TouchPointer g_touch_pointers[kMaxTouchPointers];
+int64_t g_last_gamepad_check_ns = 0;
+
 void take_over(AInputEvent* event) {
     if (AInputEvent_getDeviceId(event) <= 0) return;
     // Solo un botón pulsado o un stick movido de verdad: el mando de la Flip manda eventos de ejes en reposo, y eso
@@ -301,8 +321,221 @@ void record_input() {
 }
 
 void publish() {
-    g_input.buttons = g_key_buttons | g_axis_buttons | g_auto_buttons;
+    const bool touch = g_touch_shown.load(std::memory_order_relaxed);
+    g_input.buttons = g_key_buttons | g_axis_buttons | g_auto_buttons |
+                      (touch ? g_touch_buttons.load(std::memory_order_relaxed) : 0);
+    for (int k = 0; k < 4; k++) {
+        const int32_t v = g_phys_sticks[k] + (touch ? g_touch_sticks[k].load(std::memory_order_relaxed) : 0);
+        g_input.sticks[k] = std::clamp(v, -32767, 32767);
+    }
     record_input();
+}
+
+// --- Controles táctiles: estado compartido con el presentador ---
+// bits de stick que hacen de botón para nn::hid (los que ya calcula el mando físico en el evento de ejes).
+uint64_t touch_stick_bits() {
+    const int32_t lx = g_touch_sticks[0].load(std::memory_order_relaxed);
+    const int32_t ly = g_touch_sticks[1].load(std::memory_order_relaxed);
+    const int32_t rx = g_touch_sticks[2].load(std::memory_order_relaxed);
+    const int32_t ry = g_touch_sticks[3].load(std::memory_order_relaxed);
+    uint64_t b = 0;
+    if (lx < -16000) b |= kStickLLeft;
+    if (lx > 16000) b |= kStickLRight;
+    if (ly > 16000) b |= kStickLUp;    // y positivo arriba en la Switch
+    if (ly < -16000) b |= kStickLDown;
+    if (rx < -16000) b |= kStickRLeft;
+    if (rx > 16000) b |= kStickRRight;
+    if (ry > 16000) b |= kStickRUp;
+    if (ry < -16000) b |= kStickRDown;
+    return b;
+}
+
+void refresh_touch_visual() {
+    const bool shown = g_touch_shown.load(std::memory_order_relaxed);
+    const uint64_t bits = shown ? g_touch_held.load(std::memory_order_relaxed) | touch_stick_bits() : 0;
+    g_touch_buttons.store(bits, std::memory_order_release);
+    g_input.touch_buttons.store(bits, std::memory_order_release);
+    for (int k = 0; k < 4; k++)
+        g_input.touch_sticks[k].store(shown ? g_touch_sticks[k].load(std::memory_order_relaxed) : 0,
+                                      std::memory_order_release);
+}
+
+void touch_changed() {
+    refresh_touch_visual();
+    g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);
+    publish();
+}
+
+void latch_touch(uint64_t bit) {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_input.latched |= bit;
+    g_input.latched_until_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec + 60'000'000;  // ~4 frames
+}
+
+nnsdk::touch::Layout touch_layout(android_app* app) {
+    const float w = app && app->window ? static_cast<float>(ANativeWindow_getWidth(app->window)) : 1920.0f;
+    const float h = app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f;
+    return nnsdk::touch::make_layout(w, h);
+}
+
+TouchPointer* find_pointer(int32_t id) {
+    for (auto& p : g_touch_pointers)
+        if (p.id == id) return &p;
+    return nullptr;
+}
+
+TouchPointer* free_pointer() {
+    for (auto& p : g_touch_pointers)
+        if (p.id < 0) return &p;
+    return nullptr;
+}
+
+TouchPointer* hud_pointer() {
+    for (auto& p : g_touch_pointers)
+        if (p.control == kHudOwner) return &p;
+    return nullptr;
+}
+
+uint64_t touch_point(float x, float y) {
+    return static_cast<uint64_t>(static_cast<uint32_t>(std::lround(y))) << 32 |
+           static_cast<uint32_t>(std::lround(x));
+}
+
+// El panel del HUD solo entiende un dedo: el primero que no toca un control se lo queda. Los demás se ignoran.
+void hud_down(int32_t id, float x, float y) {
+    TouchPointer* p = hud_pointer();
+    if (!p) p = free_pointer();
+    if (!p) return;
+    p->id = id;
+    p->control = kHudOwner;
+    g_input.touch_start = touch_point(x, y);
+    g_input.touch_last = g_input.touch_start.load(std::memory_order_relaxed);
+    g_input.touch_state = 1;
+    g_input.touch_serial++;  // lo último: quien lo lea ya tiene el toque entero
+}
+
+void hud_move(float x, float y) { g_input.touch_last = touch_point(x, y); }
+
+void hud_end(float x, float y, uint32_t state) {
+    g_input.touch_last = touch_point(x, y);
+    g_input.touch_state = state;
+}
+
+bool virtual_active() {
+    if (g_touch_held.load(std::memory_order_relaxed)) return true;
+    for (const auto& s : g_touch_sticks)
+        if (s.load(std::memory_order_relaxed) != 0) return true;
+    for (const auto& p : g_touch_pointers)
+        if (p.control >= 0) return true;
+    return false;
+}
+
+// Quita los dedos que estaban en controles. Los dedos del panel del HUD se dejan: siguen siendo suyos aunque se abra
+// el panel o llegue un mando.
+void clear_virtual(bool publish_now) {
+    for (auto& p : g_touch_pointers)
+        if (p.control >= 0) p = {};
+    g_touch_held.store(0, std::memory_order_relaxed);
+    for (auto& s : g_touch_sticks) s.store(0, std::memory_order_relaxed);
+    refresh_touch_visual();
+    g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);
+    if (publish_now) publish();
+}
+
+void press_control(int control) {
+    const uint64_t bit = nnsdk::touch::npad_bit(control);
+    if (!bit || (g_touch_held.fetch_or(bit, std::memory_order_relaxed) & bit)) return;
+    latch_touch(bit);
+    touch_changed();
+}
+
+void release_control(int control) {
+    const uint64_t bit = nnsdk::touch::npad_bit(control);
+    if (!bit || !(g_touch_held.fetch_and(~bit, std::memory_order_relaxed) & bit)) return;
+    touch_changed();
+}
+
+void update_stick(android_app* app, int control, float x, float y) {
+    const auto l = touch_layout(app);
+    const bool left = control == nnsdk::touch::kLeftStick;
+    const nnsdk::touch::Circle& c = left ? l.left_stick : l.right_stick;
+    const int axis = left ? 0 : 2;
+    const float limit = c.r * 0.95f;
+    float dx = x - c.x, dy = y - c.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len > limit) {
+        dx *= limit / len;
+        dy *= limit / len;
+    }
+    const float dead = c.r * 0.10f;
+    const float nx = len < dead ? 0.0f : dx / limit;
+    const float ny = len < dead ? 0.0f : -dy / limit;  // en la Switch Y positivo es arriba
+    const int32_t vx = to_stick(nx), vy = to_stick(ny);
+    // Un cambio de menos de 128 (0,4 %) no merece ni publicarse ni redibujar el stick.
+    if (std::abs(vx - g_touch_sticks[axis].load(std::memory_order_relaxed)) < 128 &&
+        std::abs(vy - g_touch_sticks[axis + 1].load(std::memory_order_relaxed)) < 128)
+        return;
+    g_touch_sticks[axis].store(vx, std::memory_order_relaxed);
+    g_touch_sticks[axis + 1].store(vy, std::memory_order_relaxed);
+    touch_changed();
+}
+
+// ¿Hay algún mando conectado? InputDevice.getDeviceIds() + getSources() desde Java. Se pregunta una vez por segundo;
+// el evento de un mando también la dispara, para que los controles desaparezcan en cuanto se toca uno.
+bool gamepad_connected(ANativeActivity* activity) {
+    if (!activity || !activity->vm) return false;
+    JNIEnv* env = nullptr;
+    const bool attached = activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK;
+    if (attached) {
+        char name[] = "mando";
+        JavaVMAttachArgs args{JNI_VERSION_1_6, name, nullptr};
+        if (activity->vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) return false;
+    }
+    bool found = false;
+    if (jclass cls = env->FindClass("android/view/InputDevice")) {
+        jmethodID get_ids = env->GetStaticMethodID(cls, "getDeviceIds", "()[I");
+        jmethodID get = env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;");
+        jmethodID get_sources = env->GetMethodID(cls, "getSources", "()I");
+        if (get_ids && get && get_sources) {
+            if (jintArray ids = static_cast<jintArray>(env->CallStaticObjectMethod(cls, get_ids))) {
+                const jsize n = env->GetArrayLength(ids);
+                std::vector<jint> list(static_cast<size_t>(n));
+                env->GetIntArrayRegion(ids, 0, n, list.data());
+                for (jint id : list) {
+                    jobject device = env->CallStaticObjectMethod(cls, get, id);
+                    if (!device) {
+                        env->ExceptionClear();
+                        continue;
+                    }
+                    const jint sources = env->CallIntMethod(device, get_sources);
+                    env->DeleteLocalRef(device);
+                    if ((sources & AINPUT_SOURCE_GAMEPAD) || (sources & AINPUT_SOURCE_JOYSTICK)) {
+                        found = true;
+                        break;
+                    }
+                }
+                env->DeleteLocalRef(ids);
+            }
+        }
+        env->DeleteLocalRef(cls);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) activity->vm->DetachCurrentThread();
+    return found;
+}
+
+void update_touch_controls(android_app* app) {
+    const bool pad = g_touch_enabled && gamepad_connected(app ? app->activity : nullptr);
+    const bool want = g_touch_enabled && !pad;
+    if (g_input.hud_panel_open.load(std::memory_order_acquire) && virtual_active()) clear_virtual(true);
+    if (want == g_touch_shown.exchange(want, std::memory_order_release)) return;
+    if (!want) clear_virtual(false);  // con mando: sueltan los botones y los sticks antes de esconderlos
+    g_input.touch_controls_visible.store(want ? 1 : 0, std::memory_order_release);
+    g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);
+    refresh_touch_visual();
+    publish();
+    printf("[entrada] controles táctiles: %s\n", want ? "sí" : "no (mando conectado o sin_touch)");
 }
 
 void* recorder(void*) {
@@ -345,7 +578,7 @@ void* replayer(void*) {
             printf("[entrada] reproducción parada: el jugador tocó el mando\n");
             return nullptr;
         }
-        for (int k = 0; k < 4; k++) g_input.sticks[k] = e.sticks[k];
+        for (int k = 0; k < 4; k++) g_phys_sticks[k] = e.sticks[k];
         g_auto_buttons = e.buttons;
         publish();
     }
@@ -367,8 +600,8 @@ void* autoplay(void*) {
         if (t < from) continue;
         if (g_player_took_over) return nullptr;
         g_auto_buttons = 1 << 7;  // R
-        g_input.sticks[0] = to_stick(0.7f * static_cast<float>(std::sin(t * 1.6)));
-        g_input.sticks[1] = to_stick(0.4f * static_cast<float>(std::sin(t * 0.7)));
+        g_phys_sticks[0] = to_stick(0.7f * static_cast<float>(std::sin(t * 1.6)));
+        g_phys_sticks[1] = to_stick(0.4f * static_cast<float>(std::sin(t * 0.7)));
         publish();
     }
     return nullptr;
@@ -386,7 +619,7 @@ bool scripted_pad() {
     if (!f) {
         if (active) {
             active = false;
-            for (auto& s : g_input.sticks) s = 0;
+            for (auto& s : g_phys_sticks) s = 0;
             g_auto_buttons = 0;
             publish();
             printf("[entrada] mando por fichero: no\n");
@@ -400,8 +633,8 @@ bool scripted_pad() {
     if (!active) printf("[entrada] mando por fichero: sí\n");
     active = true;
     if (n >= 4) {
-        g_input.sticks[0] = to_stick(v[0]), g_input.sticks[1] = to_stick(v[1]);
-        g_input.sticks[2] = to_stick(v[2]), g_input.sticks[3] = to_stick(v[3]);
+        g_phys_sticks[0] = to_stick(v[0]), g_phys_sticks[1] = to_stick(v[1]);
+        g_phys_sticks[2] = to_stick(v[2]), g_phys_sticks[3] = to_stick(v[3]);
     }
     g_auto_buttons = n == 5 ? buttons : 0;
     publish();
@@ -421,15 +654,15 @@ void* walk(void*) {
             active = want;
             printf("[entrada] paseo automático: %s\n", active ? "sí" : "no");
             if (!active) {
-                for (auto& s : g_input.sticks) s = 0;
+                for (auto& s : g_phys_sticks) s = 0;
                 publish();
             }
         }
         if (!active) continue;
         t += 0.05;
-        g_input.sticks[0] = to_stick(0.6f * static_cast<float>(std::sin(t * 0.5)));
-        g_input.sticks[1] = to_stick(0.9f);                                          // adelante
-        g_input.sticks[2] = to_stick(0.35f * static_cast<float>(std::sin(t * 0.2)));  // la cámara barre
+        g_phys_sticks[0] = to_stick(0.6f * static_cast<float>(std::sin(t * 0.5)));
+        g_phys_sticks[1] = to_stick(0.9f);                                          // adelante
+        g_phys_sticks[2] = to_stick(0.35f * static_cast<float>(std::sin(t * 0.2)));  // la cámara barre
         publish();
     }
     return nullptr;
@@ -566,12 +799,22 @@ void* vibrator(void* arg) {
 // El último toque que se posó en el borde derecho de la pantalla (su hora de Android, en ns; 0 si no hay): la tecla BACK que
 // llega poco después es el gesto de "atrás" del sistema hecho desde ese borde.
 int64_t g_edge_touch_ns = 0;
+int32_t g_edge_pointer_id = -1;  // el dedo que hizo ese toque (con varios dedos, solo él lo cancela)
 constexpr int32_t kEdgePixels = 160;                // lo que Android cuenta como borde, con margen (hasta 48 dp)
 constexpr int64_t kEdgeGestureNs = 3'000'000'000;  // de posar el dedo a soltarlo con el gesto hecho
 
 int32_t on_input(android_app* app, AInputEvent* event) {
     take_over(event);
-    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
+    const int32_t type = AInputEvent_getType(event);
+    const int32_t source = AInputEvent_getSource(event);
+    const int64_t event_ns = type == AINPUT_EVENT_TYPE_KEY ? AKeyEvent_getEventTime(event) : AMotionEvent_getEventTime(event);
+    // Un evento de mando puede llegar antes de que toque sondear: así los controles desaparecen en cuanto se usa uno.
+    if (AInputEvent_getDeviceId(event) > 0 && (source & (AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK)) &&
+        event_ns - g_last_gamepad_check_ns >= 500'000'000) {
+        g_last_gamepad_check_ns = event_ns;
+        update_touch_controls(app);
+    }
+    if (type == AINPUT_EVENT_TYPE_KEY) {
         // El gesto de "atrás" del sistema desde el borde derecho (aparece una flecha): Android se queda con el toque y manda
         // la tecla BACK. No es el botón del juego (antes hacía de "-"): abre o cierra el panel del HUD (nvn/hud.cpp). Se
         // reconoce porque llega poco después de un toque que se posó en ese borde; el BACK de un botón físico o del borde
@@ -617,28 +860,90 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         publish();
         return 1;  // si no, Android convierte B en "atrás" y cierra la app
     }
-    // La pantalla táctil: el toque de un dedo, para el panel del HUD (deslizar de derecha a izquierda: nvn/hud.cpp).
+    // Pantalla táctil: los dedos que caen en un control mueven botones/sticks; el resto alimenta el panel del HUD (un
+    // dedo, deslizar de derecha a izquierda: nvn/hud.cpp). Con mando conectado o panel abierto, todos van al HUD.
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
         (AInputEvent_getSource(event) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
         const int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-        const uint64_t point = static_cast<uint64_t>(static_cast<uint32_t>(std::lround(AMotionEvent_getY(event, 0)))) << 32 |
-                               static_cast<uint32_t>(std::lround(AMotionEvent_getX(event, 0)));
-        if (action == AMOTION_EVENT_ACTION_DOWN) {
-            g_input.touch_start = point;
-            g_input.touch_last = point;
-            g_input.touch_state = 1;
-            g_input.touch_serial++;  // lo último: quien lo lea ya tiene el toque entero
-            // ¿Se posó en el borde derecho? (el gesto de "atrás" del sistema: ver la tecla BACK más arriba)
-            const int32_t width = app->window ? ANativeWindow_getWidth(app->window) : 1920;
-            g_edge_touch_ns = AMotionEvent_getX(event, 0) >= static_cast<float>(width - kEdgePixels) ? AMotionEvent_getEventTime(event) : 0;
-        } else if (action == AMOTION_EVENT_ACTION_MOVE || action == AMOTION_EVENT_ACTION_UP) {
-            g_input.touch_last = point;
-            if (action == AMOTION_EVENT_ACTION_UP) {
-                g_input.touch_state = 0;
-                g_edge_touch_ns = 0;  // se levantó como un toque normal: no era el gesto del sistema (ese acaba en CANCEL)
+        const int32_t index = action == AMOTION_EVENT_ACTION_MOVE ? 0 : AMotionEvent_getActionIndex(event);
+        const bool panel = g_input.hud_panel_open.load(std::memory_order_acquire) != 0;
+        if (panel && virtual_active()) clear_virtual(true);
+
+        if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+            const int32_t id = AMotionEvent_getPointerId(event, index);
+            const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
+            if (panel || !g_touch_shown.load(std::memory_order_relaxed)) {
+                if (!hud_pointer()) hud_down(id, x, y);
+            } else {
+                const int control = nnsdk::touch::hit(touch_layout(app), x, y);
+                if (control >= 0) {
+                    if (TouchPointer* p = free_pointer()) {
+                        p->id = id;
+                        p->control = control;
+                        if (control == nnsdk::touch::kLeftStick || control == nnsdk::touch::kRightStick)
+                            update_stick(app, control, x, y);
+                        else
+                            press_control(control);
+                    }
+                } else if (!hud_pointer()) {
+                    hud_down(id, x, y);
+                    const int32_t width = app && app->window ? ANativeWindow_getWidth(app->window) : 1920;
+                    if (x >= static_cast<float>(width - kEdgePixels)) {
+                        g_edge_touch_ns = AMotionEvent_getEventTime(event);
+                        g_edge_pointer_id = id;
+                    } else {
+                        g_edge_touch_ns = 0;
+                        g_edge_pointer_id = -1;
+                    }
+                }
             }
-        } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
-            g_input.touch_state = 2;
+            return 1;
+        }
+
+        if (action == AMOTION_EVENT_ACTION_MOVE) {
+            const int32_t count = AMotionEvent_getPointerCount(event);
+            for (int32_t i = 0; i < count; i++) {
+                TouchPointer* p = find_pointer(AMotionEvent_getPointerId(event, i));
+                if (!p) continue;
+                const float x = AMotionEvent_getX(event, i), y = AMotionEvent_getY(event, i);
+                if (p->control == nnsdk::touch::kLeftStick || p->control == nnsdk::touch::kRightStick)
+                    update_stick(app, p->control, x, y);
+                else if (p->control == kHudOwner)
+                    hud_move(x, y);
+            }
+            return 1;
+        }
+
+        if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_POINTER_UP) {
+            const int32_t id = AMotionEvent_getPointerId(event, index);
+            const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
+            if (TouchPointer* p = find_pointer(id)) {
+                if (p->control == nnsdk::touch::kLeftStick || p->control == nnsdk::touch::kRightStick) {
+                    const int axis = p->control == nnsdk::touch::kLeftStick ? 0 : 2;
+                    const int32_t ox = g_touch_sticks[axis].exchange(0, std::memory_order_relaxed);
+                    const int32_t oy = g_touch_sticks[axis + 1].exchange(0, std::memory_order_relaxed);
+                    if (ox != 0 || oy != 0) touch_changed();
+                } else if (p->control == kHudOwner) {
+                    hud_end(x, y, 0);
+                } else if (p->control >= 0) {
+                    release_control(p->control);
+                }
+                *p = {};
+            }
+            if (id == g_edge_pointer_id) {
+                g_edge_touch_ns = 0;
+                g_edge_pointer_id = -1;
+            }
+            return 1;
+        }
+
+        if (action == AMOTION_EVENT_ACTION_CANCEL) {
+            if (TouchPointer* p = hud_pointer()) hud_end(AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0), 2);
+            clear_virtual(true);
+            for (auto& p : g_touch_pointers) p = {};
+            g_edge_touch_ns = 0;
+            g_edge_pointer_id = -1;
+            return 1;
         }
         return 1;
     }
@@ -647,10 +952,10 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         auto axis = [&](int32_t a) { return AMotionEvent_getAxisValue(event, a, 0); };
         float lx = axis(AMOTION_EVENT_AXIS_X), ly = axis(AMOTION_EVENT_AXIS_Y);
         float rx = axis(AMOTION_EVENT_AXIS_Z), ry = axis(AMOTION_EVENT_AXIS_RZ);
-        g_input.sticks[0] = to_stick(lx);
-        g_input.sticks[1] = to_stick(-ly);  // en Android abajo es positivo
-        g_input.sticks[2] = to_stick(rx);
-        g_input.sticks[3] = to_stick(-ry);
+        g_phys_sticks[0] = to_stick(lx);
+        g_phys_sticks[1] = to_stick(-ly);  // en Android abajo es positivo
+        g_phys_sticks[2] = to_stick(rx);
+        g_phys_sticks[3] = to_stick(-ry);
         float hx = axis(AMOTION_EVENT_AXIS_HAT_X), hy = axis(AMOTION_EVENT_AXIS_HAT_Y);
         float lt = std::fmax(axis(AMOTION_EVENT_AXIS_LTRIGGER), axis(AMOTION_EVENT_AXIS_BRAKE));
         float rt = std::fmax(axis(AMOTION_EVENT_AXIS_RTRIGGER), axis(AMOTION_EVENT_AXIS_GAS));
@@ -709,8 +1014,16 @@ void on_cmd(android_app* app, int32_t cmd) {
 [[noreturn]] void pump(android_app* app) {
     while (!app->destroyRequested) {
         android_poll_source* source = nullptr;
-        if (ALooper_pollOnce(-1, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
+        // 500 ms, no -1: además de los eventos de Android hay que mirar de vez en cuando si llegó o se fue un mando.
+        if (ALooper_pollOnce(500, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
             source->process(app, source);
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const int64_t now = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+        if (now - g_last_gamepad_check_ns >= 1'000'000'000) {
+            g_last_gamepad_check_ns = now;
+            update_touch_controls(app);
+        }
     }
     exit(0);
 }
@@ -803,6 +1116,24 @@ void android_main(android_app* app) {
         __android_log_print(ANDROID_LOG_ERROR, "NieR", "no puedo escribir %s: ¿falta el permiso de archivos?",
                             log.c_str());
     }
+    // Perfil del POCO X3 Pro (6/128): mismo grupo de núcleos que el Snapdragon 865, pero Adreno 640 y algo menos de
+    // memoria. El presentador usa NIER_LOW_END para bajar la resolución antes y que el FSR completo se desactive antes.
+    {
+        char model[PROP_VALUE_MAX] = "", device[PROP_VALUE_MAX] = "";
+        __system_property_get("ro.product.model", model);
+        __system_property_get("ro.product.device", device);
+        const bool poco = strcasestr(model, "M2102J20") || strcasestr(model, "2102J20") ||
+                          strcasestr(model, "POCO X3 PRO") || strcasestr(device, "vayu") || strcasestr(device, "bhima");
+        if (poco) {
+            setenv("NIER_DEVICE_PROFILE", "poco_x3_pro", 1);
+            setenv("NIER_LOW_END", "1", 1);
+            printf("[perfil] POCO X3 Pro: modo de baja gama (resolución y FSR conservadores)\n");
+        }
+    }
+    g_touch_enabled = access((g_data + "/sin_touch").c_str(), F_OK) != 0;
+    if (!g_touch_enabled) printf("[entrada] <datos>/sin_touch: controles táctiles desactivados\n");
+    update_touch_controls(app);
+
     g_cfg.exefs = rutas::get().exefs;
     g_cfg.nnsdk = "libnnsdk.so";
     // DEPURACIÓN: el vigilante interrumpe el hilo del juego cada 15 s para volcar su pila (un tirón y más de 100 líneas en

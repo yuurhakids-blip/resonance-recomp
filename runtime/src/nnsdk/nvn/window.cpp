@@ -21,6 +21,7 @@
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
+#include "nnsdk/nvn/touch.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
 #include "nnsdk/runtime.h"
@@ -552,20 +553,24 @@ void dynamic_resolution(int interval) {
         d.count = std::min(d.count + 1, 90);
         d.since_change++;
         const double budget = interval * 16.6667e6;
+        const bool low = nvn::low_end_device();
         auto last = [&](int k) { return d.samples[(d.next - 1 - k + 180) % 90]; };
         int level = d.level;
-        if (d.count >= 8 && d.since_change >= 15 && level + 1 < kLevels) {
+        // En la Adreno 640 se baja antes (menos muestras, menos espera y una sola muestra fuera de tiempo) y se vuelve
+        // a subir más tarde: el objetivo es no pasar del presupuesto, no exprimir la resolución al milímetro.
+        const int need = low ? 6 : 8;
+        if (d.count >= need && d.since_change >= (low ? 10 : 15) && level + 1 < kLevels) {
             double sum = 0;
             int over = 0;
-            for (int k = 0; k < 8; k++) sum += last(k), over += last(k) > budget;
-            const bool cpu_fits = nvn::last_frame_run_ns() < 0.85 * budget;
-            if ((sum / 8 > 0.91 * budget || over >= 2) && cpu_fits) level++;
+            for (int k = 0; k < need; k++) sum += last(k), over += last(k) > budget;
+            const bool cpu_fits = nvn::last_frame_run_ns() < (low ? 0.88 : 0.85) * budget;
+            if ((sum / need > (low ? 0.85 : 0.91) * budget || over >= (low ? 1 : 2)) && cpu_fits) level++;
         }
-        if (level == d.level && d.count >= 90 && d.since_change >= 90 && level > 0) {
+        if (level == d.level && d.count >= (low ? 60 : 90) && d.since_change >= (low ? 60 : 90) && level > 0) {
             int64_t worst = 0;
-            for (int k = 0; k < 90; k++) worst = std::max(worst, last(k));
+            for (int k = 0; k < (low ? 60 : 90); k++) worst = std::max(worst, last(k));
             const double up = static_cast<double>(kRates[level - 1]) / kRates[level];
-            if (worst * up * up < 0.78 * budget) level--;
+            if (worst * up * up < (low ? 0.68 : 0.78) * budget) level--;
         }
         if (level != d.level) {
             if (d.logged++ < 40)
@@ -720,6 +725,7 @@ void follow_native_window(nvn::Window& w) {
             std::lock_guard queue_lock(nvn::vk_queue_mutex());
             vkQueueWaitIdle(c->queue);  // lo presentado en la vieja, terminado antes de soltarla
         }
+        touch::reset();  // sus framebuffers apuntaban a las imágenes del swapchain viejo
         if (w.swapchain) vkDestroySwapchainKHR(c->device, w.swapchain, nullptr);
         if (w.surface) vkDestroySurfaceKHR(c->instance, w.surface, nullptr);
         w.swapchain = VK_NULL_HANDLE;
@@ -882,6 +888,8 @@ void nvn::present(Window& w, int index) {
         vkCmdClearColorImage(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     }
     if (t && NVN_FLAG("captura_destello")) record_probe(probe, slot.cmd, *t, w.crop);
+    // Controles táctiles primero, con transparencia de verdad (el HUD copia buffers RGBA y no puede mezclar).
+    touch::record(slot.cmd, w.images[image], w.extent, w.format);
     hud::record(slot.cmd, w.images[image], w.extent, w.format);  // FPS y gráfica, encima del frame
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     vkEndCommandBuffer(slot.cmd);

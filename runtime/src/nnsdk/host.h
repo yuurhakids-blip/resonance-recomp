@@ -30,6 +30,14 @@ struct NnsdkInput {
     // llega la tecla BACK): abre o cierra el panel del HUD. En los 32 bits altos, el touch_serial del toque que lo hizo; en
     // los bajos, una cuenta que sube con cada gesto.
     std::atomic<uint64_t> hud_gesture{0};
+    // Controles táctiles en pantalla (nvn/touch.cpp). El loader decide si se ven (sin mando físico), pulsa sus botones y
+    // mueve sus sticks; el presentador los dibuja encima del frame. touch_controls_serial sube con cada cambio visual.
+    std::atomic<uint32_t> touch_controls_visible{0};
+    std::atomic<uint32_t> touch_controls_serial{0};
+    std::atomic<uint64_t> touch_buttons{0};       // bits de NpadButton pulsados en pantalla
+    std::atomic<int32_t> touch_sticks[4] = {};     // sticks virtuales, igual que sticks[], solo para dibujar
+    // El loader no procesa los controles táctiles mientras el panel del HUD está abierto (lo escribe nvn/hud.cpp).
+    std::atomic<uint32_t> hud_panel_open{0};
 };
 
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.

@@ -41,6 +41,7 @@
 #include "nnsdk/nvn/lsfg/dll.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
+#include "nnsdk/nvn/touch.h"
 
 namespace nvn::lsfg {
 
@@ -552,6 +553,9 @@ bool FrameGen::record_blit(Slot& s, const Window& w, uint32_t image) {
         vkCmdBlitImage(s.blit, out.image, VK_IMAGE_LAYOUT_GENERAL, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                        &region, VK_FILTER_LINEAR);
     }
+    // Los framebuffers del overlay son por imagen del swapchain: el generado usa otra que el real, así que también hay
+    // que dibujarlo aquí o los controles parpadearían a 15 Hz con LSFG 2x.
+    touch::record(s.blit, w.images[image], w.extent, w.format);
     hud::record(s.blit, w.images[image], w.extent, w.format);  // el HUD también en los generados
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = 0;
@@ -592,7 +596,7 @@ void FrameGen::present(Window& w, Texture* t) {
     // Flujo a un cuarto por defecto: medido en las Ruinas, 3,5 ms por frame generado frente a 6,5 a la mitad, y así cabe
     // con el frame real en zonas abiertas. lsfg_flujo_50 / lsfg_flujo_100 para comparar.
     const float flow = NVN_FLAG("lsfg_flujo_100") ? 1.0f : NVN_FLAG("lsfg_flujo_50") ? 0.5f : 0.25f;
-    const bool reduced = NVN_FLAG("lsfg_media");
+    const bool reduced = NVN_FLAG("lsfg_media") || nvn::low_end_device();  // Adreno 640: no pagar el frame generado a resolución completa
     const bool guarded = !NVN_FLAG("lsfg_sin_guarda");
     if (!enabled_) {
         enabled_ = true;
