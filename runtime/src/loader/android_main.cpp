@@ -161,32 +161,11 @@ struct PadInfo {
     int vendor = 0, product = 0;
     int layout = -1;  // el último elegido (para avisar en el log cuando cambia)
 };
-// El nombre y los ids USB del mando por JNI (InputDevice.getDevice(id)), una vez por id.
-PadInfo device_info(ANativeActivity* activity, int32_t id) {
-    PadInfo info;
-    JNIEnv* env = nullptr;
-    JavaVMAttachArgs attach{JNI_VERSION_1_6, "entrada", nullptr};
-    if (!activity || activity->vm->AttachCurrentThread(&env, &attach) != JNI_OK || !env) return info;
-    if (jclass cls = env->FindClass("android/view/InputDevice")) {
-        jmethodID get = env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;");
-        jmethodID get_name = env->GetMethodID(cls, "getName", "()Ljava/lang/String;");
-        jmethodID get_vendor = env->GetMethodID(cls, "getVendorId", "()I");
-        jmethodID get_product = env->GetMethodID(cls, "getProductId", "()I");
-        jobject device = get && get_name && get_vendor && get_product ? env->CallStaticObjectMethod(cls, get, id) : nullptr;
-        if (device) {
-            if (auto* str = static_cast<jstring>(env->CallObjectMethod(device, get_name))) {
-                if (const char* chars = env->GetStringUTFChars(str, nullptr)) {
-                    info.name = chars;
-                    env->ReleaseStringUTFChars(str, chars);
-                }
-            }
-            info.vendor = env->CallIntMethod(device, get_vendor);
-            info.product = env->CallIntMethod(device, get_product);
-        }
-    }
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    activity->vm->DetachCurrentThread();  // el hilo de la app no se queda enganchado (al salir abortaría)
-    return info;
+// Sin JNI (FindClass desde el hilo de entrada crashea en algunos dispositivos): los mandos externos llegan por
+// posición (Xbox), que es lo que ya se supone más abajo. El modo de la Flip se lee de la propiedad del sistema y los
+// archivos <datos>/botones_xbox y botones_retro siguen forzando el mapa.
+PadInfo device_info(ANativeActivity*, int32_t) {
+    return PadInfo{};  // sin JNI: nombre y vendor desconocidos, se aplica el mapa Xbox por defecto
 }
 // El modo del mando de la Retroid (persist.sys.gamepad.type): 1 Xbox, 0 Retro, 2 ninguno; -1 si no existe la propiedad.
 int retroid_pad_mode() {
@@ -263,10 +242,12 @@ std::atomic<bool> g_player_took_over{false};
 // Un dedo puede estar en un control, en el panel del HUD o no estar asignado (se ignoran los dedos que sobran). Todo lo
 // que publish() lee desde otros hilos es atómico; las tablas de dedos las toca solo el hilo de Android.
 constexpr int kHudOwner = -2;
+constexpr int kGameTouchOwner = -3;  // dedo que va a la pantalla táctil del juego (nn::hid)
 constexpr int kMaxTouchPointers = 16;
 struct TouchPointer {
     int32_t id = -1;
-    int control = -1;  // nnsdk::touch::Control, kHudOwner o -1 (libre)
+    int control = -1;  // nnsdk::touch::Control, kHudOwner, kGameTouchOwner o -1 (libre)
+    int slot = -1;     // ranura 0..15 cuando control == kGameTouchOwner
 };
 bool g_touch_enabled = true;  // <datos>/sin_touch, leído al arrancar; si existe, los controles no se muestran
 std::atomic<bool> g_touch_shown{false};
@@ -274,6 +255,25 @@ std::atomic<uint64_t> g_touch_held{0}, g_touch_buttons{0};
 std::atomic<int32_t> g_touch_sticks[4] = {};
 TouchPointer g_touch_pointers[kMaxTouchPointers];
 int64_t g_last_gamepad_check_ns = 0;
+
+int64_t now_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+}
+
+// Un mando físico se detecta por sus eventos, sin JNI: FindClass/GetObjectClass desde el hilo de android_main
+// crashea en algunos dispositivos. Al primer evento de mando los controles en pantalla se esconden; vuelven cuando
+// han pasado 2 s sin eventos (el mando se soltó o se quitó).
+std::atomic<int64_t> g_last_pad_event_ns{0};
+
+// Ranuras de la pantalla táctil del juego: los dedos que no tocan controles ni el HUD se publican en g_input.
+struct HidTouchSlot {
+    bool used = false;
+    bool ending = false;
+    int64_t end_ns = 0;
+};
+HidTouchSlot g_hid_slots[16];
 
 void take_over(AInputEvent* event) {
     if (AInputEvent_getDeviceId(event) <= 0) return;
@@ -287,7 +287,9 @@ void take_over(AInputEvent* event) {
                         std::fabs(AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, 0)) > 0.5f ||
                         std::fabs(AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Z, 0)) > 0.5f ||
                         std::fabs(AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RZ, 0)) > 0.5f);
-    if ((!key && !stick) || g_player_took_over.exchange(true)) return;
+    if (!key && !stick) return;
+    g_last_pad_event_ns.store(now_ns(), std::memory_order_relaxed);
+    if (g_player_took_over.exchange(true)) return;
     g_auto_buttons = 0;
     printf("[entrada] el jugador toma el mando: autojuego desactivado\n");
 }
@@ -422,6 +424,85 @@ void hud_end(float x, float y, uint32_t state) {
     g_input.touch_state = state;
 }
 
+// --- Pantalla táctil del juego (como dm_touch_set de nx2androidX) ---
+int free_hid_slot() {
+    for (int i = 0; i < 16; i++)
+        if (!g_hid_slots[i].used) return i;
+    return -1;
+}
+
+void refresh_hid_touch() {
+    uint32_t n = 0;
+    for (const auto& s : g_hid_slots)
+        if (s.used) n++;
+    g_input.hid_touch_count.store(n, std::memory_order_release);
+    g_input.hid_touch_serial.fetch_add(1, std::memory_order_release);
+}
+
+void hid_touch_xy(android_app* app, int slot, float x, float y) {
+    const float w = app && app->window ? static_cast<float>(ANativeWindow_getWidth(app->window)) : 1920.0f;
+    const float h = app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f;
+    NnsdkTouchPoint& p = g_input.hid_touch_points[slot];
+    p.x.store(std::clamp(static_cast<int32_t>(std::lround(x / w * 1280.0f)), 0, 1279), std::memory_order_relaxed);
+    p.y.store(std::clamp(static_cast<int32_t>(std::lround(y / h * 720.0f)), 0, 719), std::memory_order_relaxed);
+}
+
+void game_touch_down(android_app* app, int32_t id, float x, float y) {
+    TouchPointer* p = free_pointer();
+    const int slot = free_hid_slot();
+    if (!p || slot < 0) return;
+    p->id = id;
+    p->control = kGameTouchOwner;
+    p->slot = slot;
+    g_hid_slots[slot] = {};
+    g_hid_slots[slot].used = true;
+    NnsdkTouchPoint& t = g_input.hid_touch_points[slot];
+    t.finger_id.store(slot, std::memory_order_relaxed);
+    t.diameter_x.store(30, std::memory_order_relaxed);
+    t.diameter_y.store(30, std::memory_order_relaxed);
+    t.rotation_angle.store(0, std::memory_order_relaxed);
+    hid_touch_xy(app, slot, x, y);
+    t.attributes.store(1, std::memory_order_relaxed);  // Start
+    refresh_hid_touch();
+}
+
+void game_touch_move(android_app* app, int slot, float x, float y) {
+    if (slot < 0 || slot >= 16 || !g_hid_slots[slot].used) return;
+    hid_touch_xy(app, slot, x, y);
+    g_input.hid_touch_points[slot].attributes.store(0, std::memory_order_relaxed);
+    refresh_hid_touch();
+}
+
+void game_touch_up(android_app* app, int slot, float x, float y) {
+    if (slot < 0 || slot >= 16 || !g_hid_slots[slot].used) return;
+    hid_touch_xy(app, slot, x, y);
+    g_input.hid_touch_points[slot].attributes.store(2, std::memory_order_relaxed);  // End
+    g_hid_slots[slot].ending = true;
+    g_hid_slots[slot].end_ns = now_ns();
+    refresh_hid_touch();
+}
+
+// Un End se deja visible ~80 ms para que el juego, que lee a 5 ms, no se lo pierda.
+void hid_touch_flush() {
+    const int64_t now = now_ns();
+    bool changed = false;
+    for (int i = 0; i < 16; i++) {
+        if (!g_hid_slots[i].ending || now - g_hid_slots[i].end_ns < 80'000'000) continue;
+        g_input.hid_touch_points[i].finger_id.store(-1, std::memory_order_relaxed);
+        g_input.hid_touch_points[i].attributes.store(0, std::memory_order_relaxed);
+        g_hid_slots[i] = {};
+        changed = true;
+    }
+    if (changed) refresh_hid_touch();
+}
+
+void clear_game_touches() {
+    for (auto& p : g_touch_pointers)
+        if (p.control == kGameTouchOwner) p = {};
+    for (int i = 0; i < 16; i++)
+        if (g_hid_slots[i].used) game_touch_up(nullptr, i, 0, 0);
+}
+
 bool virtual_active() {
     if (g_touch_held.load(std::memory_order_relaxed)) return true;
     for (const auto& s : g_touch_sticks)
@@ -434,6 +515,7 @@ bool virtual_active() {
 // Quita los dedos que estaban en controles. Los dedos del panel del HUD se dejan: siguen siendo suyos aunque se abra
 // el panel o llegue un mando.
 void clear_virtual(bool publish_now) {
+    clear_game_touches();
     for (auto& p : g_touch_pointers)
         if (p.control >= 0) p = {};
     g_touch_held.store(0, std::memory_order_relaxed);
@@ -481,95 +563,11 @@ void update_stick(android_app* app, int control, float x, float y) {
     touch_changed();
 }
 
-// ¿Hay algún mando conectado? InputDevice.getDeviceIds() + getSources() desde Java. Se pregunta una vez por segundo;
-// el evento de un mando también la dispara, para que los controles desaparezcan en cuanto se toca uno.
-bool gamepad_connected(ANativeActivity* activity) {
-    // FindClass() desde este hilo puede fallar/crashar en algunos JNI: partimos del propio objeto NativeActivity y
-    // subimos por getSystemService("input"), obteniendo las clases con GetObjectClass(). Así no dependemos del
-    // classloader del hilo ni de AttachCurrentThread.
-    JNIEnv* env = activity ? activity->env : nullptr;
-    jobject activity_obj = activity ? activity->clazz : nullptr;
-    printf("[entrada] JNI: actividad %p objeto %p env %p\n", static_cast<void*>(activity),
-           static_cast<void*>(activity_obj), static_cast<void*>(env));
-    fflush(stdout);
-    if (!env || !activity_obj) return false;
-    auto clear = [&]() {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-    };
-    clear();  // por si quedó una excepción de hide_system_bars/take_over
-
-    bool found = false;
-    jclass activity_class = env->GetObjectClass(activity_obj);
-    printf("[entrada] JNI: clase actividad %p\n", static_cast<void*>(activity_class));
-    fflush(stdout);
-    if (!activity_class) {
-        clear();
-        return false;
-    }
-    jmethodID get_service = env->GetMethodID(activity_class, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
-    clear();
-    printf("[entrada] JNI: getSystemService %p\n", static_cast<void*>(get_service));
-    fflush(stdout);
-    if (!get_service) {
-        env->DeleteLocalRef(activity_class);
-        return false;
-    }
-
-    jstring service_name = env->NewStringUTF("input");
-    clear();
-    jobject manager = env->CallObjectMethod(activity_obj, get_service, service_name);
-    clear();
-    env->DeleteLocalRef(service_name);
-    env->DeleteLocalRef(activity_class);
-    printf("[entrada] JNI: InputManager %p\n", static_cast<void*>(manager));
-    fflush(stdout);
-    if (!manager) return false;
-
-    jclass manager_class = env->GetObjectClass(manager);
-    if (!manager_class) {
-        clear();
-        env->DeleteLocalRef(manager);
-        return false;
-    }
-    jmethodID get_ids = env->GetMethodID(manager_class, "getDeviceIds", "()[I");
-    clear();
-    jmethodID get = env->GetMethodID(manager_class, "getDevice", "(I)Landroid/view/InputDevice;");
-    clear();
-    printf("[entrada] JNI: metodos manager %p %p\n", static_cast<void*>(get_ids), static_cast<void*>(get));
-    fflush(stdout);
-    if (get_ids && get) {
-        jintArray ids = static_cast<jintArray>(env->CallObjectMethod(manager, get_ids));
-        clear();
-        printf("[entrada] JNI: dispositivos %p\n", static_cast<void*>(ids));
-        fflush(stdout);
-        if (ids) {
-            const jsize n = env->GetArrayLength(ids);
-            std::vector<jint> list(static_cast<size_t>(n));
-            env->GetIntArrayRegion(ids, 0, n, list.data());
-            clear();
-            for (jint id : list) {
-                jobject device = env->CallObjectMethod(manager, get, id);
-                clear();
-                if (!device) continue;
-                jclass device_class = env->GetObjectClass(device);
-                clear();
-                jmethodID get_sources = device_class ? env->GetMethodID(device_class, "getSources", "()I") : nullptr;
-                clear();
-                const jint sources = get_sources ? env->CallIntMethod(device, get_sources) : 0;
-                clear();
-                if (device_class) env->DeleteLocalRef(device_class);
-                env->DeleteLocalRef(device);
-                if ((sources & AINPUT_SOURCE_GAMEPAD) || (sources & AINPUT_SOURCE_JOYSTICK)) {
-                    found = true;
-                    break;
-                }
-            }
-            env->DeleteLocalRef(ids);
-        }
-    }
-    env->DeleteLocalRef(manager_class);
-    env->DeleteLocalRef(manager);
-    return found;
+// Sin JNI: un mando se considera conectado mientras sigan llegando eventos suyos. Igual que nx2androidX, el evento
+// del mando esconde los controles en pantalla; cuando dejan de llegar eventos (se soltó o desconectó) vuelven a aparecer.
+bool gamepad_connected(ANativeActivity*) {
+    const int64_t last = g_last_pad_event_ns.load(std::memory_order_relaxed);
+    return last != 0 && now_ns() - last < 2'000'000'000LL;
 }
 
 void update_touch_controls(android_app* app) {
@@ -913,8 +911,9 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         publish();
         return 1;  // si no, Android convierte B en "atrás" y cierra la app
     }
-    // Pantalla táctil: los dedos que caen en un control mueven botones/sticks; el resto alimenta el panel del HUD (un
-    // dedo, deslizar de derecha a izquierda: nvn/hud.cpp). Con mando conectado o panel abierto, todos van al HUD.
+    // Pantalla táctil, igual que nx2androidX: los dedos que caen en un control mueven botones/sticks; el gesto del
+    // borde derecho abre el panel del HUD; cualquier otro dedo se publica como toque de la pantalla táctil del juego
+    // (nn::hid::GetTouchScreenState). Con el panel abierto, todos los dedos van al HUD.
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
         (AInputEvent_getSource(event) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
         const int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
@@ -929,9 +928,9 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
             const int32_t id = AMotionEvent_getPointerId(event, index);
             const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
-            if (panel || !g_touch_shown.load(std::memory_order_relaxed)) {
-                if (!hud_pointer()) hud_down(id, x, y);
-            } else {
+            const int32_t width = app && app->window ? ANativeWindow_getWidth(app->window) : 1920;
+            const bool edge = x >= static_cast<float>(width - kEdgePixels);
+            if (!panel && g_touch_shown.load(std::memory_order_relaxed)) {
                 const int control = nnsdk::touch::hit(touch_layout(app), x, y);
                 if (control >= 0) {
                     if (TouchPointer* p = free_pointer()) {
@@ -942,17 +941,17 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                         else
                             press_control(control);
                     }
-                } else if (!hud_pointer()) {
-                    hud_down(id, x, y);
-                    const int32_t width = app && app->window ? ANativeWindow_getWidth(app->window) : 1920;
-                    if (x >= static_cast<float>(width - kEdgePixels)) {
-                        g_edge_touch_ns = AMotionEvent_getEventTime(event);
-                        g_edge_pointer_id = id;
-                    } else {
-                        g_edge_touch_ns = 0;
-                        g_edge_pointer_id = -1;
-                    }
+                    return 1;
                 }
+            }
+            if (edge && !hud_pointer()) {
+                hud_down(id, x, y);
+                g_edge_touch_ns = AMotionEvent_getEventTime(event);
+                g_edge_pointer_id = id;
+            } else if (!panel) {
+                game_touch_down(app, id, x, y);  // dedo para el juego, no para los controles ni el HUD
+            } else if (!hud_pointer()) {
+                hud_down(id, x, y);
             }
             return 1;
         }
@@ -963,7 +962,9 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                 TouchPointer* p = find_pointer(AMotionEvent_getPointerId(event, i));
                 if (!p) continue;
                 const float x = AMotionEvent_getX(event, i), y = AMotionEvent_getY(event, i);
-                if (p->control == nnsdk::touch::kLeftStick || p->control == nnsdk::touch::kRightStick)
+                if (p->control == kGameTouchOwner)
+                    game_touch_move(app, p->slot, x, y);
+                else if (p->control == nnsdk::touch::kLeftStick || p->control == nnsdk::touch::kRightStick)
                     update_stick(app, p->control, x, y);
                 else if (p->control == kHudOwner)
                     hud_move(x, y);
@@ -975,7 +976,9 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             const int32_t id = AMotionEvent_getPointerId(event, index);
             const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
             if (TouchPointer* p = find_pointer(id)) {
-                if (p->control == nnsdk::touch::kLeftStick || p->control == nnsdk::touch::kRightStick) {
+                if (p->control == kGameTouchOwner) {
+                    game_touch_up(app, p->slot, x, y);
+                } else if (p->control == nnsdk::touch::kLeftStick || p->control == nnsdk::touch::kRightStick) {
                     const int axis = p->control == nnsdk::touch::kLeftStick ? 0 : 2;
                     const int32_t ox = g_touch_sticks[axis].exchange(0, std::memory_order_relaxed);
                     const int32_t oy = g_touch_sticks[axis + 1].exchange(0, std::memory_order_relaxed);
@@ -1071,6 +1074,7 @@ void on_cmd(android_app* app, int32_t cmd) {
 [[noreturn]] void pump(android_app* app) {
     while (!app->destroyRequested) {
         android_poll_source* source = nullptr;
+        hid_touch_flush();  // limpia los End que ya vio el juego
         // 500 ms, no -1: además de los eventos de Android hay que mirar de vez en cuando si llegó o se fue un mando.
         if (ALooper_pollOnce(500, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
             source->process(app, source);

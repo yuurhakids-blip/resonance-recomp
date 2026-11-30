@@ -6,6 +6,16 @@
 
 #include <atomic>
 
+// Un dedo de la pantalla táctil tal como lo publica el loader; nn::hid lo copia en nn::hid::TouchState.
+// attributes: bit 0 = Start (dedo nuevo), bit 1 = End (dedo levantado). Coordenadas ya en 1280x720.
+struct NnsdkTouchPoint {
+    std::atomic<uint32_t> attributes{0};
+    std::atomic<int32_t> finger_id{-1};  // 0..15, -1 = libre
+    std::atomic<int32_t> x{0}, y{0};
+    std::atomic<int32_t> diameter_x{30}, diameter_y{30};
+    std::atomic<int32_t> rotation_angle{0};
+};
+
 // Mando de la Flip, ya en términos de la Switch: lo escribe el loader con los eventos de Android y lo
 // lee nn::hid (modo portátil).
 struct NnsdkInput {
@@ -38,6 +48,11 @@ struct NnsdkInput {
     std::atomic<int32_t> touch_sticks[4] = {};     // sticks virtuales, igual que sticks[], solo para dibujar
     // El loader no procesa los controles táctiles mientras el panel del HUD está abierto (lo escribe nvn/hud.cpp).
     std::atomic<uint32_t> hud_panel_open{0};
+    // Pantalla táctil del juego (nn::hid::GetTouchScreenState), como en nx2androidX: los dedos que no caen en un
+    // control ni en el HUD se publican aquí en coordenadas de la consola. hid_touch_serial sube con cada cambio.
+    std::atomic<uint32_t> hid_touch_count{0};
+    std::atomic<uint32_t> hid_touch_serial{0};
+    NnsdkTouchPoint hid_touch_points[16];
 };
 
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.

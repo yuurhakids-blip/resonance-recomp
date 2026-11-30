@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "nnsdk/host.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
@@ -552,16 +554,90 @@ void ControllerSupportArg::SetDefault() {
     memset(storage + 5, 0, sizeof storage - 5);
 }
 
-// --- Pantalla táctil, gestos, ratón y teclado: presentes pero sin nada que contar ---
+// --- Pantalla táctil: el loader publica los dedos que no se gastan en controles ni en el HUD ---
+// La lógica es la de hle_touch.c de nx2androidX: el juego recorre muestras más nuevas que la última que vio
+// (main+0x7c6c44c), así que un toque corto entre dos lecturas no puede desaparecer. Por eso recordamos cada dedo
+// aquí y repetimos su "End" un par de muestras después de que el loader lo suelte.
+struct TouchLatch {
+    int state = 0;  // 0 libre, 1 pulsado, 2 levantado
+    int end_left = 0;
+    int32_t x = 0, y = 0;
+};
+static TouchLatch g_touch_latch[16];
+static int64_t g_touch_sample = 0;
+static int64_t g_touch_last_ns = 0;
 
-// Una sola muestra, sin toques: el juego recorre las muestras más nuevas que la última que vio (main+0x7c6c44c) y se
-// queda con el número de la primera.
-// Unity (Disco Elysium) pide todas las instancias de 1 a 16 toques.
 template <size_t N>
 int GetTouchScreenStates(TouchScreenState<N>* out, int count) {
     if (count < 1) return 0;
     memset(out, 0, sizeof *out);
-    out->sampling_number = sample_clock();
+    out->sampling_number = ++g_touch_sample;
+
+    const int64_t ns = [] {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+    }();
+    out->touches[0].delta_time = g_touch_last_ns ? ns - g_touch_last_ns : 0;  // ns, como el SDK
+    g_touch_last_ns = ns;
+
+    NnsdkInput* in = nnsdk::host().input;
+    bool seen[16] = {};
+    size_t k = 0;
+    if (in) {
+        const uint32_t n = std::min<uint32_t>(in->hid_touch_count.load(std::memory_order_acquire), 16);
+        for (uint32_t i = 0; i < n && k < N; i++) {
+            const int32_t slot = in->hid_touch_points[i].finger_id.load(std::memory_order_relaxed);
+            if (slot < 0 || slot >= 16) continue;
+            uint32_t attr = in->hid_touch_points[i].attributes.load(std::memory_order_relaxed);
+            int32_t x = in->hid_touch_points[i].x.load(std::memory_order_relaxed);
+            int32_t y = in->hid_touch_points[i].y.load(std::memory_order_relaxed);
+            TouchLatch& l = g_touch_latch[slot];
+            seen[slot] = true;
+            l.x = x;
+            l.y = y;
+            if (l.state == 0) {
+                l.state = 1;
+                attr |= 1;  // Start
+            } else if (attr & 2) {
+                l.state = 2;
+                l.end_left = 1;  // esta muestra y la siguiente
+            } else {
+                attr &= ~1u;
+            }
+            TouchState& t = out->touches[k++];
+            t.delta_time = 0;
+            t.attributes = attr;
+            t.finger_id = slot;
+            t.x = std::clamp(x, 0, 1279);
+            t.y = std::clamp(y, 0, 719);
+            t.diameter_x = t.diameter_y = 30;
+            t.rotation_angle = 0;
+            t.reserved = 0;
+        }
+    }
+    // Dedos que el loader ya soltó: seguimos publicando su End un par de muestras.
+    for (int slot = 0; slot < 16 && k < N; slot++) {
+        TouchLatch& l = g_touch_latch[slot];
+        if (seen[slot]) continue;
+        if (l.state == 1) {
+            l.state = 2;
+            l.end_left = 2;
+        }
+        if (l.state != 2 || l.end_left <= 0) continue;
+        l.end_left--;
+        TouchState& t = out->touches[k++];
+        t.delta_time = 0;
+        t.attributes = 2;
+        t.finger_id = slot;
+        t.x = std::clamp(l.x, 0, 1279);
+        t.y = std::clamp(l.y, 0, 719);
+        t.diameter_x = t.diameter_y = 30;
+        t.rotation_angle = 0;
+        t.reserved = 0;
+        if (l.end_left == 0) l.state = 0;
+    }
+    out->count = static_cast<int32_t>(k);
     return 1;
 }
 template <size_t N>
