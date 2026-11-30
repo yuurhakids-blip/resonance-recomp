@@ -865,7 +865,11 @@ int32_t on_input(android_app* app, AInputEvent* event) {
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
         (AInputEvent_getSource(event) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
         const int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-        const int32_t index = action == AMOTION_EVENT_ACTION_MOVE ? 0 : AMotionEvent_getActionIndex(event);
+        // El NDK no tiene AMotionEvent_getActionIndex(): el índice viene en los bits altos de getAction().
+        const int32_t index = action == AMOTION_EVENT_ACTION_MOVE
+                                  ? 0
+                                  : ((AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                                     AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
         const bool panel = g_input.hud_panel_open.load(std::memory_order_acquire) != 0;
         if (panel && virtual_active()) clear_virtual(true);
 
