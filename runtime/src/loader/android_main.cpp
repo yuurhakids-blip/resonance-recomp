@@ -398,15 +398,15 @@ float window_h(android_app* app) {
              : (app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f);
 }
 
-// AMotionEvent da coordenadas del espacio de pantalla (horizontal), pero el presentador dibuja en el buffer del
-// surface, que puede estar girado 90°. Convertimos con la rotación que el compositor aplica (VK_SURFACE_TRANSFORM_*).
+// AMotionEvent da coordenadas del espacio de pantalla, pero el presentador dibuja en el buffer del surface, que puede
+// estar girado. Convertimos con VK_SURFACE_TRANSFORM_*: 0x2=90°, 0x4=180°, 0x8=270° (0x1 es IDENTITY).
 void view_xy(android_app* app, float x, float y, float& vx, float& vy) {
     const float w = window_w(app), h = window_h(app);
-    const uint32_t rot = g_input.touch_view_rotation.load(std::memory_order_acquire) & 7u;  // 1=90, 2=180, 4=270
+    const uint32_t rot = g_input.touch_view_rotation.load(std::memory_order_acquire) & 0xEu;
     switch (rot) {
-        case 1: vx = y, vy = h - x; break;  // el buffer se gira 90° en sentido horario al presentar
-        case 2: vx = w - x, vy = h - y; break;
-        case 4: vx = w - y, vy = x; break;
+        case 0x2: vx = y, vy = h - x; break;  // giro de 90° en sentido horario al presentar
+        case 0x4: vx = w - x, vy = h - y; break;
+        case 0x8: vx = w - y, vy = x; break;  // 270° (lo que usa el POCO X3 Pro)
         default: vx = x, vy = y; break;
     }
     vx = std::clamp(vx, 0.0f, std::max(0.0f, w - 1.0f));
@@ -948,8 +948,7 @@ void* vibrator(void* arg) {
 // llega poco después es el gesto de "atrás" del sistema hecho desde ese borde.
 int64_t g_edge_touch_ns = 0;
 int32_t g_edge_pointer_id = -1;  // el dedo que hizo ese toque (con varios dedos, solo él lo cancela)
-constexpr int32_t kEdgePixels = 160;                // lo que Android cuenta como borde, con margen (hasta 48 dp)
-constexpr int64_t kEdgeGestureNs = 3'000'000'000;  // de posar el dedo a soltarlo con el gesto hecho
+constexpr int32_t kEdgePixels = 160;  // lo que Android cuenta como borde, con margen (hasta 48 dp)
 
 int32_t on_input(android_app* app, AInputEvent* event) {
     take_over(event);
@@ -967,22 +966,18 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         // la tecla BACK. No es el botón del juego (antes hacía de "-"): abre o cierra el panel del HUD (nvn/hud.cpp). Se
         // reconoce porque llega poco después de un toque que se posó en ese borde; el BACK de un botón físico o del borde
         // izquierdo sigue siendo "-".
-        if (AKeyEvent_getKeyCode(event) == AKEYCODE_BACK) {
-            static bool swallow_up = false;
-            const int64_t since = AKeyEvent_getEventTime(event) - g_edge_touch_ns;
-            if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN && g_edge_touch_ns && since >= 0 && since < kEdgeGestureNs) {
-                g_edge_touch_ns = 0;
-                swallow_up = true;
+        if (AKeyEvent_getKeyCode(event) == AKEYCODE_BACK &&
+            !(source & (AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK))) {
+            // Android se queda con el gesto del borde derecho y a veces no nos da su ACTION_DOWN: por eso cualquier
+            // BACK que no venga de un mando abre o cierra el panel. El BACK del mando sigue siendo el botón "-".
+            g_edge_touch_ns = 0;
+            if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
                 static uint32_t gestures = 0;
                 g_input.hud_gesture = static_cast<uint64_t>(g_input.touch_serial.load()) << 32 | ++gestures;
-                printf("[entrada] gesto del borde derecho: panel del HUD\n");
+                printf("[entrada] BACK: panel del HUD\n");
                 fflush(stdout);
-                return 1;
             }
-            if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP && swallow_up) {
-                swallow_up = false;
-                return 1;
-            }
+            return 1;  // DOWN y UP: ni "-" ni cerrar la app
         }
         // La lectura (por posición o por nombre) solo cuenta para A/B/X/Y: las demás teclas (volumen, atrás, las de otros
         // dispositivos) no preguntan por ella, y así no sueltan los botones de un mando al cambiar la de otro.
