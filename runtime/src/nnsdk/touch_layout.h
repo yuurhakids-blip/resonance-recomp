@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace nnsdk::touch {
@@ -236,7 +237,7 @@ inline Layout make_layout(float w, float h, const LayoutConfig* cfg) {
         c.r = std::clamp(c.r * e.scale, 12.0f, std::max(140.0f, h * 0.22f));
     };
     const auto rect = [&](Rect& r, int id) {
-        LayoutEntry& e = cfg->e[id];
+        const LayoutEntry& e = cfg->e[id];
         const float cx = (e.x >= 0.0f ? e.x * w : r.x + r.w * 0.5f);
         const float cy = (e.y >= 0.0f ? e.y * h : r.y + r.h * 0.5f);
         r.w = std::clamp(r.w * e.scale, 32.0f, w * 0.42f);
@@ -269,33 +270,32 @@ inline bool load_layout_config(const char* path, LayoutConfig& cfg) {
     FILE* f = fopen(path, "re");
     if (!f) return false;
     char line[256];
-    bool any = false;
+    bool any = false, versioned = false;
     while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "# touch_layout v2", 17)) versioned = true;
         if (line[0] == '#' || line[0] == '\n') continue;
         int id = -1;
         float x = 0, y = 0, s = 1;
         if (sscanf(line, "%d %f %f %f", &id, &x, &y, &s) != 4) continue;
         if (id < 0 || id >= kCount) continue;
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(s)) continue;
-        cfg.e[id].x = clip01(x);
-        cfg.e[id].y = clip01(y);
+        cfg.e[id].x = x < 0.0f ? -1.0f : clip01(x);  // -1: deja el sitio de fábrica para esa resolución
+        cfg.e[id].y = y < 0.0f ? -1.0f : clip01(y);
         cfg.e[id].scale = clip_scale(s);
         any = true;
     }
     fclose(f);
-    return any;
+    return any && versioned;  // un archivo de una versión anterior se descarta: sus coordenadas están mal escaladas
 }
 
 inline bool save_layout_config(const char* path, const LayoutConfig& cfg) {
     FILE* f = fopen(path, "we");
     if (!f) return false;
-    const Layout base = default_layout(1280, 720);
-    fprintf(f, "# Controles tactiles: id x y escala (x e y normalizados, 0..1). Se edita desde el panel.\n");
+    fprintf(f, "# touch_layout v2\n");
+    fprintf(f, "# Controles tactiles: id x y escala (x e y normalizados, 0..1; -1 = sitio de fabrica).\n");
     for (int i = 0; i < kCount; i++) {
-        float x = cfg.e[i].x, y = cfg.e[i].y;
-        if (x < 0.0f || y < 0.0f) control_center(base, i, x, y);
-        fprintf(f, "%2d %.6f %.6f %.4f  # %s\n", i, clip01(x / 1280.0f), clip01(y / 720.0f),
-                clip_scale(cfg.e[i].scale), control_name(i));
+        const LayoutEntry& e = cfg.e[i];
+        fprintf(f, "%2d %.6f %.6f %.4f  # %s\n", i, e.x, e.y, clip_scale(e.scale), control_name(i));
     }
     fclose(f);
     return true;

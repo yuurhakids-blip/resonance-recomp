@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "nnsdk/host.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/hud.h"
@@ -160,6 +161,12 @@ bool create_swapchain(nvn::Window& w) {
     // da el tamaño ya en horizontal (1920x1080) con una rotación de 90°. Pretransformar obligaría a
     // dibujar girado (el blit no puede), así que se pide sin transformar y la gira el compositor.
     w.extent = caps.currentExtent;
+    // El loader hit-testea los controles con esta medida exacta: en el POCO X3 Pro ANativeWindow y el swapchain no
+    // coinciden siempre, y eso desplazaba los botones respecto al dedo.
+    if (nnsdk::NnsdkInput* in = nnsdk::host().input) {
+        in->touch_view_width.store(w.extent.width, std::memory_order_release);
+        in->touch_view_height.store(w.extent.height, std::memory_order_release);
+    }
     VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     NVN_LOG("swapchain %ux%u (transformación actual 0x%x, usada 0x%x)\n", w.extent.width, w.extent.height,

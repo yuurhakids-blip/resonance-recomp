@@ -52,6 +52,9 @@ struct NnsdkInput {
     // <datos>/touch_layout.txt. El presentador recarga el archivo cuando cambia touch_layout_serial.
     std::atomic<uint32_t> touch_layout_edit{0};
     std::atomic<uint32_t> touch_layout_serial{0};
+    // Tamaño real del swapchain, publicado por el presentador. El loader hit-testea con estas medidas, no con las de
+    // ANativeWindow: en algunos móviles (POCO X3 Pro) difieren y los controles salían desplazados.
+    std::atomic<uint32_t> touch_view_width{0}, touch_view_height{0};
     // Pantalla táctil del juego (nn::hid::GetTouchScreenState), como en nx2androidX: los dedos que no caen en un
     // control ni en el HUD se publican aquí en coordenadas de la consola. hid_touch_serial sube con cada cambio.
     std::atomic<uint32_t> hid_touch_count{0};

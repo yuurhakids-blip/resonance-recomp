@@ -385,11 +385,17 @@ void latch_touch(uint64_t bit) {
     g_input.latched_until_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec + 60'000'000;  // ~4 frames
 }
 
+// El presentador publica el tamaño del swapchain. Usar ANativeWindow directamente desplazaba los controles en el POCO
+// X3 Pro (la ventana y el surface no tienen por qué coincidir); si aún no hay swapchain, se usa la ventana.
 float window_w(android_app* app) {
-    return app && app->window ? static_cast<float>(ANativeWindow_getWidth(app->window)) : 1920.0f;
+    const uint32_t v = g_input.touch_view_width.load(std::memory_order_acquire);
+    return v ? static_cast<float>(v)
+             : (app && app->window ? static_cast<float>(ANativeWindow_getWidth(app->window)) : 1920.0f);
 }
 float window_h(android_app* app) {
-    return app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f;
+    const uint32_t v = g_input.touch_view_height.load(std::memory_order_acquire);
+    return v ? static_cast<float>(v)
+             : (app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f);
 }
 
 nnsdk::touch::Layout touch_layout(android_app* app) {
@@ -512,8 +518,7 @@ void refresh_hid_touch() {
 }
 
 void hid_touch_xy(android_app* app, int slot, float x, float y) {
-    const float w = app && app->window ? static_cast<float>(ANativeWindow_getWidth(app->window)) : 1920.0f;
-    const float h = app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f;
+    const float w = window_w(app), h = window_h(app);
     NnsdkTouchPoint& p = g_input.hid_touch_points[slot];
     p.x.store(std::clamp(static_cast<int32_t>(std::lround(x / w * 1280.0f)), 0, 1279), std::memory_order_relaxed);
     p.y.store(std::clamp(static_cast<int32_t>(std::lround(y / h * 720.0f)), 0, 719), std::memory_order_relaxed);
@@ -1002,8 +1007,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
             const int32_t id = AMotionEvent_getPointerId(event, index);
             const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
-            const int32_t width = app && app->window ? ANativeWindow_getWidth(app->window) : 1920;
-            const bool edge = x >= static_cast<float>(width - kEdgePixels);
+            const bool edge = x >= window_w(app) - static_cast<float>(kEdgePixels);
             // El borde derecho sigue siendo del panel incluso editando: así se puede volver a abrir para salir.
             if (edge && !hud_pointer()) {
                 hud_down(id, x, y);
