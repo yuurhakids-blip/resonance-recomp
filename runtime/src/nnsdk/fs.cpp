@@ -125,6 +125,66 @@ std::string data_dir() {
     return env ? env : "/sdcard/NieR";
 }
 
+// El UECommandLine.txt del juego pide ../../../FFRS/FFRS.uproject, pero ese descriptor no viene en el RomFS de la
+// dump (solo está FFRS/Content/...). Unpackaged UE no lo necesita para leer los paks, pero la inicialización lo abre
+// y aborta si no existe. Lo creamos una vez en <datos>/virtual/FFRS/, sin tocar la carpeta del juego.
+static const char kUproject[] = R"({
+	"FileVersion": 3,
+	"EngineAssociation": "4.27",
+	"Category": "",
+	"Description": "",
+	"Modules": [
+		{ "Name": "FFRS", "Type": "Runtime", "LoadingPhase": "Default" }
+	]
+}
+)";
+
+std::string normalize_guest_rel(std::string s) {
+    std::vector<std::string> parts;
+    for (size_t i = 0; i < s.size();) {
+        size_t j = s.find('/', i);
+        if (j == std::string::npos) j = s.size();
+        std::string part = s.substr(i, j - i);
+        i = j + 1;
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else {
+            parts.push_back(part);
+        }
+    }
+    std::string out;
+    for (const auto& p : parts) {
+        if (!out.empty()) out += '/';
+        out += p;
+    }
+    return out;
+}
+
+std::string virtual_rom_path(const std::string& rel) {
+    if (normalize_guest_rel(rel) != "FFRS/FFRS.uproject") return {};
+    const std::string base = data_dir() + "/virtual";
+    const std::string file = base + "/FFRS/FFRS.uproject";
+    struct stat st;
+    if (stat(file.c_str(), &st) != 0 || st.st_size == 0) {
+        mkdir(base.c_str(), 0775);
+        mkdir((base + "/FFRS").c_str(), 0775);
+        int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
+        if (fd >= 0) {
+            const size_t len = sizeof(kUproject) - 1;
+            size_t done = 0;
+            while (done < len) {
+                ssize_t n = write(fd, kUproject + done, len - done);
+                if (n <= 0) break;
+                done += static_cast<size_t>(n);
+            }
+            close(fd);
+            printf("[fs] descriptor UE sintético: %s\n", file.c_str());
+        }
+    }
+    return file;
+}
+
 Result from_errno() {
     if (errno == ENOENT || errno == ENOTDIR) return kPathNotFound;
     if (errno == EEXIST) return kPathAlreadyExists;
@@ -150,6 +210,8 @@ std::string host_path(const char* path, Mount* out = nullptr) {
     if (out) *out = it->second;
     const char* rest = colon ? colon + 1 : "";
     while (*rest == '/') rest++;
+    if (name == "rom")
+        if (std::string vp = virtual_rom_path(rest); !vp.empty()) return vp;
     return it->second.dir + "/" + rest;
 }
 
