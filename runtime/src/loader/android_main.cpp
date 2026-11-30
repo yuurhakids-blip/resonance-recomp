@@ -484,44 +484,49 @@ void update_stick(android_app* app, int control, float x, float y) {
 // ¿Hay algún mando conectado? InputDevice.getDeviceIds() + getSources() desde Java. Se pregunta una vez por segundo;
 // el evento de un mando también la dispara, para que los controles desaparezcan en cuanto se toca uno.
 bool gamepad_connected(ANativeActivity* activity) {
-    if (!activity || !activity->vm) return false;
-    JNIEnv* env = nullptr;
-    const bool attached = activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK;
-    if (attached) {
-        char name[] = "mando";
-        JavaVMAttachArgs args{JNI_VERSION_1_6, name, nullptr};
-        if (activity->vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) return false;
-    }
+    // Se llama siempre desde el hilo de android_main (pump/on_input), que ya tiene el JNIEnv de la actividad. Usar
+    // GetEnv/AttachCurrentThread aquí podía dejar la excepción pendiente —o desconectar el hilo— en algunas versiones.
+    JNIEnv* env = activity ? activity->env : nullptr;
+    if (!env) return false;
+    auto clear = [&]() {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    };
     bool found = false;
-    if (jclass cls = env->FindClass("android/view/InputDevice")) {
-        jmethodID get_ids = env->GetStaticMethodID(cls, "getDeviceIds", "()[I");
-        jmethodID get = env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;");
-        jmethodID get_sources = env->GetMethodID(cls, "getSources", "()I");
-        if (get_ids && get && get_sources) {
-            if (jintArray ids = static_cast<jintArray>(env->CallStaticObjectMethod(cls, get_ids))) {
-                const jsize n = env->GetArrayLength(ids);
-                std::vector<jint> list(static_cast<size_t>(n));
-                env->GetIntArrayRegion(ids, 0, n, list.data());
-                for (jint id : list) {
-                    jobject device = env->CallStaticObjectMethod(cls, get, id);
-                    if (!device) {
-                        env->ExceptionClear();
-                        continue;
-                    }
-                    const jint sources = env->CallIntMethod(device, get_sources);
-                    env->DeleteLocalRef(device);
-                    if ((sources & AINPUT_SOURCE_GAMEPAD) || (sources & AINPUT_SOURCE_JOYSTICK)) {
-                        found = true;
-                        break;
-                    }
-                }
-                env->DeleteLocalRef(ids);
-            }
-        }
-        env->DeleteLocalRef(cls);
+    jclass cls = env->FindClass("android/view/InputDevice");
+    if (!cls) {
+        clear();
+        return false;
     }
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    if (attached) activity->vm->DetachCurrentThread();
+    jmethodID get_ids = env->GetStaticMethodID(cls, "getDeviceIds", "()[I");
+    clear();
+    jmethodID get = env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;");
+    clear();
+    jmethodID get_sources = env->GetMethodID(cls, "getSources", "()I");
+    clear();
+    if (get_ids && get && get_sources) {
+        jintArray ids = static_cast<jintArray>(env->CallStaticObjectMethod(cls, get_ids));
+        clear();
+        if (ids) {
+            const jsize n = env->GetArrayLength(ids);
+            std::vector<jint> list(static_cast<size_t>(n));
+            env->GetIntArrayRegion(ids, 0, n, list.data());
+            clear();
+            for (jint id : list) {
+                jobject device = env->CallStaticObjectMethod(cls, get, id);
+                clear();
+                if (!device) continue;
+                const jint sources = env->CallIntMethod(device, get_sources);
+                clear();
+                env->DeleteLocalRef(device);
+                if ((sources & AINPUT_SOURCE_GAMEPAD) || (sources & AINPUT_SOURCE_JOYSTICK)) {
+                    found = true;
+                    break;
+                }
+            }
+            env->DeleteLocalRef(ids);
+        }
+    }
+    env->DeleteLocalRef(cls);
     return found;
 }
 
