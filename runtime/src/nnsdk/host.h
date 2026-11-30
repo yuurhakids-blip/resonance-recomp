@@ -52,6 +52,9 @@ struct NnsdkInput {
     // <datos>/touch_layout.txt. El presentador recarga el archivo cuando cambia touch_layout_serial.
     std::atomic<uint32_t> touch_layout_edit{0};
     std::atomic<uint32_t> touch_layout_serial{0};
+    // El panel "Restablecer controles" sube este contador; el loader borra touch_layout.txt y vuelve a la disposición
+    // de fábrica sin hace falta reiniciar la app.
+    std::atomic<uint32_t> touch_layout_reset{0};
     // Tamaño real del swapchain, publicado por el presentador. El loader hit-testea con estas medidas, no con las de
     // ANativeWindow: en algunos móviles (POCO X3 Pro) difieren y los controles salían desplazados.
     std::atomic<uint32_t> touch_view_width{0}, touch_view_height{0};

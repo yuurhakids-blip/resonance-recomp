@@ -262,7 +262,11 @@ nnsdk::touch::LayoutConfig g_touch_layout_cfg;
 struct LayoutEditor {
     int control = nnsdk::touch::kNone;
     int32_t pointer = -1, second = -1;
-    float px = 0, py = 0, qx = 0, qy = 0, pinch0 = 0, scale0 = 1;
+    float sx = 0, sy = 0;  // donde se posó el dedo: hasta que se mueva de verdad, no se toca el control
+    float px = 0, py = 0, qx = 0, qy = 0;  // posiciones actuales (para la pinza)
+    float dx = 0, dy = 0;  // desplazamiento entre el dedo y el centro del control
+    float pinch0 = 0, scale0 = 1;
+    bool moved = false;
 };
 LayoutEditor g_layout_editor;
 
@@ -440,21 +444,26 @@ float editor_pinch() {
 }
 
 void layout_edit_down(android_app* app, int32_t id, float x, float y) {
+    auto& e = g_layout_editor;
     const int c = nnsdk::touch::nearest_control(touch_layout(app), x, y, std::max(140.0f, window_h(app) * 0.10f));
     if (c < 0) return;
-    if (g_layout_editor.pointer < 0) {
-        g_layout_editor.control = c;
-        g_layout_editor.pointer = id;
-        g_layout_editor.px = x;
-        g_layout_editor.py = y;
-        nnsdk::touch::set_control_center(g_touch_layout_cfg, c, x, y, window_w(app), window_h(app));
-        save_touch_layout();
-    } else if (g_layout_editor.second < 0 && id != g_layout_editor.pointer) {
-        g_layout_editor.second = id;
-        g_layout_editor.qx = x;
-        g_layout_editor.qy = y;
-        g_layout_editor.pinch0 = std::max(20.0f, editor_pinch());
-        g_layout_editor.scale0 = g_touch_layout_cfg.e[c].scale;
+    if (e.pointer < 0) {
+        float cx = 0, cy = 0;
+        nnsdk::touch::control_center(touch_layout(app), c, cx, cy);
+        e.control = c;
+        e.pointer = id;
+        e.sx = e.px = x;
+        e.sy = e.py = y;
+        e.dx = cx - x;  // conservar el desplazamiento: un toque no debe hacer saltar el control al dedo
+        e.dy = cy - y;
+        e.moved = false;
+        e.pinch0 = 0;
+    } else if (e.second < 0 && id != e.pointer) {
+        e.second = id;
+        e.qx = x;
+        e.qy = y;
+        e.pinch0 = std::max(20.0f, editor_pinch());
+        e.scale0 = g_touch_layout_cfg.e[e.control].scale;
     }
 }
 
@@ -463,12 +472,18 @@ void layout_edit_move(android_app* app, int32_t id, float x, float y) {
     if (e.control < 0) return;
     if (id == e.pointer) {
         e.px = x, e.py = y;
-        nnsdk::touch::set_control_center(g_touch_layout_cfg, e.control, x, y, window_w(app), window_h(app));
+        // Umbral de 12 px: al posar el dedo (o al dudar) no se mueve nada, solo al arrastrar de verdad.
+        if (!e.moved && std::sqrt((x - e.sx) * (x - e.sx) + (y - e.sy) * (y - e.sy)) < 12.0f) return;
+        e.moved = true;
+        nnsdk::touch::set_control_center(g_touch_layout_cfg, e.control, x + e.dx, y + e.dy,
+                                         window_w(app), window_h(app));
     } else if (id == e.second) {
         e.qx = x, e.qy = y;
-        if (e.pinch0 > 0.0f)
+        if (e.pinch0 > 0.0f) {
+            e.moved = true;
             g_touch_layout_cfg.e[e.control].scale =
                 nnsdk::touch::clip_scale(e.scale0 * editor_pinch() / e.pinch0);
+        }
     } else {
         return;
     }
@@ -1188,6 +1203,16 @@ void on_cmd(android_app* app, int32_t cmd) {
     while (!app->destroyRequested) {
         android_poll_source* source = nullptr;
         hid_touch_flush();  // limpia los End que ya vio el juego
+        static uint32_t layout_reset_seen = 0;
+        if (const uint32_t r = g_input.touch_layout_reset.load(std::memory_order_acquire); r != layout_reset_seen) {
+            layout_reset_seen = r;
+            reset_layout_editor();
+            g_touch_layout_cfg = nnsdk::touch::LayoutConfig{};
+            unlink(nnsdk::touch::layout_config_path().c_str());
+            g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
+            printf("[entrada] disposición táctil restablecida\n");
+            fflush(stdout);
+        }
         // 500 ms, no -1: además de los eventos de Android hay que mirar de vez en cuando si llegó o se fue un mando.
         if (ALooper_pollOnce(500, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
             source->process(app, source);

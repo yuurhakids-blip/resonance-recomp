@@ -203,9 +203,10 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   a elegir la carpeta. Ese borde queda libre de controles; con el panel abierto, los dedos van al panel, no al juego. Con
   la carpeta ya elegida, la app abre el juego directamente.
 - En el panel está *Editar controles*: al activarlo se cierra el panel; arrastra un control con un dedo para moverlo o usa
-   dos dedos sobre él para hacerlo más grande o más pequeño. Cada cambio se guarda en `touch_layout.txt` dentro de la
-   carpeta del juego y se aplica al instante. Desliza de nuevo desde el borde derecho y toca el interruptor para salir.
-   Si borras `touch_layout.txt`, vuelve la disposición original.
+   dos dedos sobre él para hacerlo más grande o más pequeño. Tocar sin arrastrar ya no mueve nada: hace falta un desplazamiento
+   de al menos 12 px. Cada cambio se guarda en `touch_layout.txt` dentro de la carpeta del juego y se aplica al instante.
+   Desliza de nuevo desde el borde derecho y toca el interruptor para salir. Si la disposición quedó rara, toca
+   *Restablecer controles* en el mismo panel: borra `touch_layout.txt` y vuelve a la original sin reiniciar la app.
 - En GitHub Actions, el flujo **build apk** compila la APK en cada push a `main` y deja el artefacto
   `resonanceport-<commit>` con la APK y su SHA-256; las etiquetas `v*` publican una release firmada.
 - En ese panel también está *Guardar reporte*: el log, una captura del momento en que abriste el panel e información del

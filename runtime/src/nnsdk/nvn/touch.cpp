@@ -32,18 +32,22 @@ struct Color {
     uint8_t r, g, b, a;
 };
 
-constexpr Color kStickBase{12, 15, 22, 92};
-constexpr Color kStickEdge{205, 212, 230, 135};
-constexpr Color kKnob{220, 226, 242, 150};
-constexpr Color kKnobEdge{250, 252, 255, 205};
-constexpr Color kKnobActive{82, 174, 255, 225};
-constexpr Color kKnobEdgeActive{235, 247, 255, 235};
-constexpr Color kButtonFill{12, 15, 22, 155};
-constexpr Color kButtonPressed{72, 102, 160, 220};
-constexpr Color kButtonEdge{220, 226, 240, 180};
-constexpr Color kButtonPressedEdge{250, 252, 255, 235};
-constexpr Color kText{245, 247, 252, 235};
-constexpr Color kTextDark{10, 12, 18, 235};
+// Colores más opacos y con borde claro: en la pantalla brillante del POCO los controles anteriores se confundían con el
+// frame y parecían estar detrás del juego. El relleno sigue siendo oscuro para no tapar la escena, pero el contorno y las
+// letras son casi sólidos.
+constexpr Color kOutline{0, 0, 0, 190};
+constexpr Color kStickBase{8, 12, 20, 170};
+constexpr Color kStickEdge{235, 240, 255, 230};
+constexpr Color kKnob{235, 240, 250, 225};
+constexpr Color kKnobEdge{255, 255, 255, 255};
+constexpr Color kKnobActive{82, 174, 255, 245};
+constexpr Color kKnobEdgeActive{255, 255, 255, 255};
+constexpr Color kButtonFill{8, 12, 20, 210};
+constexpr Color kButtonPressed{72, 102, 160, 240};
+constexpr Color kButtonEdge{245, 248, 255, 245};
+constexpr Color kButtonPressedEdge{255, 255, 255, 255};
+constexpr Color kText{255, 255, 255, 255};
+constexpr Color kTextDark{10, 12, 18, 255};
 constexpr Color kFace[4] = {
     {232, 74, 74, 235},   // A
     {246, 206, 74, 235},  // B
@@ -608,6 +612,7 @@ private:
         const auto stick = [&](const Circle& c, int32_t vx, int32_t vy) {
             const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
             const bool active = std::abs(vx) + std::abs(vy) > 4000;
+            cv.circle(cx, cy, r + std::max(2.0f, r * 0.10f), kOutline);
             cv.circle(cx, cy, r, kStickBase);
             cv.ring(cx, cy, r, std::max(2.0f, r * 0.055f), kStickEdge);
             const float kr = r * 0.42f;
@@ -627,6 +632,7 @@ private:
             const Circle& c = l.face[i];
             const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
             const bool pressed = (buttons & npad_bit(face_ids[i])) != 0;
+            cv.circle(cx, cy, r + std::max(2.0f, r * 0.10f), kOutline);
             cv.circle(cx, cy, r, pressed ? kFace[i] : kButtonFill);
             cv.ring(cx, cy, r, std::max(2.0f, r * 0.10f), pressed ? kButtonPressedEdge : kFace[i]);
             cv.text_center(cx, cy, font, face_labels[i], pressed ? kTextDark : kText);
@@ -638,6 +644,7 @@ private:
             const Circle& c = l.dpad[i];
             const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
             const bool pressed = (buttons & npad_bit(dpad_ids[i])) != 0;
+            cv.circle(cx, cy, r + std::max(2.0f, r * 0.10f), kOutline);
             cv.circle(cx, cy, r, pressed ? kButtonPressed : kButtonFill);
             cv.ring(cx, cy, r, std::max(2.0f, r * 0.10f), pressed ? kButtonPressedEdge : kButtonEdge);
             cv.text_center(cx, cy, font, dpad_labels[i], pressed ? kTextDark : kText);
@@ -659,6 +666,7 @@ private:
 
         const Circle& mc = l.menu;
         const float mx = X(mc.x), my = Y(mc.y), mr = R(mc.r);
+        cv.circle(mx, my, mr + std::max(2.0f, mr * 0.10f), kOutline);
         cv.circle(mx, my, mr, kButtonFill);
         cv.ring(mx, my, mr, std::max(2.0f, mr * 0.10f), kButtonEdge);
         cv.text_center(mx, my, font + 1, "M", kText);
