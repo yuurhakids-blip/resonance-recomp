@@ -398,6 +398,26 @@ float window_h(android_app* app) {
              : (app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f);
 }
 
+// AMotionEvent da coordenadas del espacio de pantalla (horizontal), pero el presentador dibuja en el buffer del
+// surface, que puede estar girado 90°. Convertimos con la rotación que el compositor aplica (VK_SURFACE_TRANSFORM_*).
+void view_xy(android_app* app, float x, float y, float& vx, float& vy) {
+    const float w = window_w(app), h = window_h(app);
+    const uint32_t rot = g_input.touch_view_rotation.load(std::memory_order_acquire) & 7u;  // 1=90, 2=180, 4=270
+    switch (rot) {
+        case 1: vx = y, vy = h - x; break;  // el buffer se gira 90° en sentido horario al presentar
+        case 2: vx = w - x, vy = h - y; break;
+        case 4: vx = w - y, vy = x; break;
+        default: vx = x, vy = y; break;
+    }
+    vx = std::clamp(vx, 0.0f, std::max(0.0f, w - 1.0f));
+    vy = std::clamp(vy, 0.0f, std::max(0.0f, h - 1.0f));
+    static int logged = 0;
+    if (logged++ < 3) {
+        printf("[entrada] view %gx%g rot %u: %.0f,%.0f -> %.0f,%.0f\n", w, h, rot, x, y, vx, vy);
+        fflush(stdout);
+    }
+}
+
 nnsdk::touch::Layout touch_layout(android_app* app) {
     return nnsdk::touch::make_layout(window_w(app), window_h(app), &g_touch_layout_cfg);
 }
@@ -1006,7 +1026,8 @@ int32_t on_input(android_app* app, AInputEvent* event) {
 
         if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
             const int32_t id = AMotionEvent_getPointerId(event, index);
-            const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
+            float x = 0, y = 0;
+            view_xy(app, AMotionEvent_getX(event, index), AMotionEvent_getY(event, index), x, y);
             const bool edge = x >= window_w(app) - static_cast<float>(kEdgePixels);
             // El borde derecho sigue siendo del panel incluso editando: así se puede volver a abrir para salir.
             if (edge && !hud_pointer()) {
@@ -1046,7 +1067,8 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             for (int32_t i = 0; i < count; i++) {
                 const int32_t id = AMotionEvent_getPointerId(event, i);
                 TouchPointer* p = find_pointer(id);
-                const float x = AMotionEvent_getX(event, i), y = AMotionEvent_getY(event, i);
+                float x = 0, y = 0;
+                view_xy(app, AMotionEvent_getX(event, i), AMotionEvent_getY(event, i), x, y);
                 if (editing && !panel) {
                     layout_edit_move(app, id, x, y);
                     continue;
@@ -1064,7 +1086,8 @@ int32_t on_input(android_app* app, AInputEvent* event) {
 
         if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_POINTER_UP) {
             const int32_t id = AMotionEvent_getPointerId(event, index);
-            const float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
+            float x = 0, y = 0;
+            view_xy(app, AMotionEvent_getX(event, index), AMotionEvent_getY(event, index), x, y);
             if (TouchPointer* p = find_pointer(id)) {
                 if (p->control == kGameTouchOwner) {
                     game_touch_up(app, p->slot, x, y);
@@ -1090,7 +1113,11 @@ int32_t on_input(android_app* app, AInputEvent* event) {
 
         if (action == AMOTION_EVENT_ACTION_CANCEL) {
             if (editing) reset_layout_editor();
-            if (TouchPointer* p = hud_pointer()) hud_end(AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0), 2);
+            if (TouchPointer* p = hud_pointer()) {
+                float x = 0, y = 0;
+                view_xy(app, AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0), x, y);
+                hud_end(x, y, 2);
+            }
             clear_virtual(true);
             for (auto& p : g_touch_pointers) p = {};
             g_edge_touch_ns = 0;

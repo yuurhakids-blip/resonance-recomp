@@ -166,6 +166,10 @@ bool create_swapchain(nvn::Window& w) {
     if (NnsdkInput* in = nnsdk::host().input) {
         in->touch_view_width.store(w.extent.width, std::memory_order_release);
         in->touch_view_height.store(w.extent.height, std::memory_order_release);
+        // Publicamos la rotación del surface, no la que pedimos: con preTransform=IDENTITY es el compositor quien gira.
+        in->touch_view_rotation.store(static_cast<uint32_t>(caps.currentTransform), std::memory_order_release);
+        NVN_LOG("tamaño de entrada publicado: %ux%u rotación 0x%x\n", w.extent.width, w.extent.height,
+                static_cast<uint32_t>(caps.currentTransform));
     }
     VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;

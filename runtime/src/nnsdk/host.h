@@ -55,6 +55,9 @@ struct NnsdkInput {
     // Tamaño real del swapchain, publicado por el presentador. El loader hit-testea con estas medidas, no con las de
     // ANativeWindow: en algunos móviles (POCO X3 Pro) difieren y los controles salían desplazados.
     std::atomic<uint32_t> touch_view_width{0}, touch_view_height{0};
+    // VkSurfaceTransformFlagBitsKHR del surface (bits de rotación): el loader convierte las coordenadas de Android
+    // (espacio de pantalla) a las del buffer que dibuja el presentador.
+    std::atomic<uint32_t> touch_view_rotation{0};
     // Pantalla táctil del juego (nn::hid::GetTouchScreenState), como en nx2androidX: los dedos que no caen en un
     // control ni en el HUD se publican aquí en coordenadas de la consola. hid_touch_serial sube con cada cambio.
     std::atomic<uint32_t> hid_touch_count{0};
