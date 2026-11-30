@@ -487,12 +487,16 @@ bool gamepad_connected(ANativeActivity* activity) {
     // Se llama siempre desde el hilo de android_main (pump/on_input), que ya tiene el JNIEnv de la actividad. Usar
     // GetEnv/AttachCurrentThread aquí podía dejar la excepción pendiente —o desconectar el hilo— en algunas versiones.
     JNIEnv* env = activity ? activity->env : nullptr;
+    printf("[entrada] JNI: actividad %p env %p\n", static_cast<void*>(activity), static_cast<void*>(env));
+    fflush(stdout);
     if (!env) return false;
     auto clear = [&]() {
         if (env->ExceptionCheck()) env->ExceptionClear();
     };
     bool found = false;
     jclass cls = env->FindClass("android/view/InputDevice");
+    printf("[entrada] JNI: clase InputDevice %p\n", static_cast<void*>(cls));
+    fflush(stdout);
     if (!cls) {
         clear();
         return false;
@@ -503,9 +507,14 @@ bool gamepad_connected(ANativeActivity* activity) {
     clear();
     jmethodID get_sources = env->GetMethodID(cls, "getSources", "()I");
     clear();
+    printf("[entrada] JNI: metodos %p %p %p\n", static_cast<void*>(get_ids), static_cast<void*>(get),
+           static_cast<void*>(get_sources));
+    fflush(stdout);
     if (get_ids && get && get_sources) {
         jintArray ids = static_cast<jintArray>(env->CallStaticObjectMethod(cls, get_ids));
         clear();
+        printf("[entrada] JNI: dispositivos %p\n", static_cast<void*>(ids));
+        fflush(stdout);
         if (ids) {
             const jsize n = env->GetArrayLength(ids);
             std::vector<jint> list(static_cast<size_t>(n));
@@ -531,8 +540,13 @@ bool gamepad_connected(ANativeActivity* activity) {
 }
 
 void update_touch_controls(android_app* app) {
+    printf("[entrada] update_touch_controls: entrando (actividad %p)\n", static_cast<void*>(app ? app->activity : nullptr));
+    fflush(stdout);
     const bool pad = g_touch_enabled && gamepad_connected(app ? app->activity : nullptr);
     const bool want = g_touch_enabled && !pad;
+    printf("[entrada] mando conectado: %s; touch_enabled %d; want %d\n", pad ? "sí" : "no", g_touch_enabled ? 1 : 0,
+           want ? 1 : 0);
+    fflush(stdout);
     if (g_input.hud_panel_open.load(std::memory_order_acquire) && virtual_active()) clear_virtual(true);
     if (want == g_touch_shown.exchange(want, std::memory_order_release)) return;
     if (!want) clear_virtual(false);  // con mando: sueltan los botones y los sticks antes de esconderlos
@@ -541,6 +555,7 @@ void update_touch_controls(android_app* app) {
     refresh_touch_visual();
     publish();
     printf("[entrada] controles táctiles: %s\n", want ? "sí" : "no (mando conectado o sin_touch)");
+    fflush(stdout);
 }
 
 void* recorder(void*) {
@@ -1140,7 +1155,8 @@ void android_main(android_app* app) {
         }
     }
     g_touch_enabled = access((g_data + "/sin_touch").c_str(), F_OK) != 0;
-    if (!g_touch_enabled) printf("[entrada] <datos>/sin_touch: controles táctiles desactivados\n");
+    printf("[entrada] sin_touch: %s\n", g_touch_enabled ? "no" : "sí");
+    fflush(stdout);
     update_touch_controls(app);
 
     g_cfg.exefs = rutas::get().exefs;
