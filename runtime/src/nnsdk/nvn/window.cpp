@@ -163,7 +163,7 @@ bool create_swapchain(nvn::Window& w) {
     w.extent = caps.currentExtent;
     // El loader hit-testea los controles con esta medida exacta: en el POCO X3 Pro ANativeWindow y el swapchain no
     // coinciden siempre, y eso desplazaba los botones respecto al dedo.
-    if (nnsdk::NnsdkInput* in = nnsdk::host().input) {
+    if (NnsdkInput* in = nnsdk::host().input) {
         in->touch_view_width.store(w.extent.width, std::memory_order_release);
         in->touch_view_height.store(w.extent.height, std::memory_order_release);
     }
