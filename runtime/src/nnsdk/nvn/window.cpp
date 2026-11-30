@@ -725,7 +725,7 @@ void follow_native_window(nvn::Window& w) {
             std::lock_guard queue_lock(nvn::vk_queue_mutex());
             vkQueueWaitIdle(c->queue);  // lo presentado en la vieja, terminado antes de soltarla
         }
-        touch::reset();  // sus framebuffers apuntaban a las imágenes del swapchain viejo
+        nvn::touch::reset();  // sus framebuffers apuntaban a las imágenes del swapchain viejo
         if (w.swapchain) vkDestroySwapchainKHR(c->device, w.swapchain, nullptr);
         if (w.surface) vkDestroySurfaceKHR(c->instance, w.surface, nullptr);
         w.swapchain = VK_NULL_HANDLE;
@@ -889,7 +889,7 @@ void nvn::present(Window& w, int index) {
     }
     if (t && NVN_FLAG("captura_destello")) record_probe(probe, slot.cmd, *t, w.crop);
     // Controles táctiles primero, con transparencia de verdad (el HUD copia buffers RGBA y no puede mezclar).
-    touch::record(slot.cmd, w.images[image], w.extent, w.format);
+    nvn::touch::record(slot.cmd, w.images[image], w.extent, w.format);
     hud::record(slot.cmd, w.images[image], w.extent, w.format);  // FPS y gráfica, encima del frame
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     vkEndCommandBuffer(slot.cmd);

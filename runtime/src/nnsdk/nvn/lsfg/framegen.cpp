@@ -555,7 +555,7 @@ bool FrameGen::record_blit(Slot& s, const Window& w, uint32_t image) {
     }
     // Los framebuffers del overlay son por imagen del swapchain: el generado usa otra que el real, así que también hay
     // que dibujarlo aquí o los controles parpadearían a 15 Hz con LSFG 2x.
-    touch::record(s.blit, w.images[image], w.extent, w.format);
+    nvn::touch::record(s.blit, w.images[image], w.extent, w.format);
     hud::record(s.blit, w.images[image], w.extent, w.format);  // el HUD también en los generados
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = 0;
