@@ -93,7 +93,7 @@ may stutter while its shaders are translated and compiled; they are cached for t
   stick and face buttons on the right; the rightmost strip stays free for Android's back gesture. The controls vanish as
   soon as a USB/Bluetooth controller is seen and come back when it is disconnected. While the settings panel is open,
   touches go to the panel instead of the game. Create `sin_touch` in the game folder to disable the pad and use touch
-  only for the panel.
+  only for the panel. Tap the **M** button at the top right (or press Android's Back key) to open the settings panel.
 - **Edit the layout.** *Edit controls* in the settings panel closes the panel and enters the editor: drag a control with
   one finger to move it, or use two fingers on it to pinch and resize. Every change is saved to `touch_layout.txt` in the
   game folder and applied immediately. Swipe in from the right edge again and tap the switch to leave the editor.
@@ -199,6 +199,7 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   táctiles semitransparentes (dos sticks, cruceta, botones, hombros y menú); se esconden en cuanto se conecta un mando y vuelven al
   desconectarlo. Si creas un archivo `sin_touch` en la carpeta del juego, no aparecen. Deslizando un dedo desde el borde
   derecho de la pantalla sale un panel de ajustes, con el interruptor del contador de FPS, el del modo TV y el de volver
+   También se abre tocando el botón **M** arriba a la derecha o con la tecla Atrás de Android.
   a elegir la carpeta. Ese borde queda libre de controles; con el panel abierto, los dedos van al panel, no al juego. Con
   la carpeta ya elegida, la app abre el juego directamente.
 - En el panel está *Editar controles*: al activarlo se cierra el panel; arrastra un control con un dedo para moverlo o usa

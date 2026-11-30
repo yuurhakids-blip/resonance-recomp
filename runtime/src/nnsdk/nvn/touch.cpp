@@ -26,7 +26,7 @@ namespace {
 using namespace nnsdk::touch;
 
 constexpr int kStaging = 8;  // anillo de staging: el upload cambia poco, pero con LSFG hay varios frames en vuelo
-constexpr int kMaxScissor = 20;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu
+constexpr int kMaxScissor = 21;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + botón del panel
 
 struct Color {
     uint8_t r, g, b, a;
@@ -656,6 +656,12 @@ private:
         shoulder(l.zr, "ZR", kShoulderZR);
         shoulder(l.minus, "-", kMinus);
         shoulder(l.plus, "+", kPlus);
+
+        const Circle& mc = l.menu;
+        const float mx = X(mc.x), my = Y(mc.y), mr = R(mc.r);
+        cv.circle(mx, my, mr, kButtonFill);
+        cv.ring(mx, my, mr, std::max(2.0f, mr * 0.10f), kButtonEdge);
+        cv.text_center(mx, my, font + 1, "M", kText);
     }
 
     void upload(VkCommandBuffer cmd) {
@@ -724,6 +730,7 @@ private:
         add(kShoulderZR);
         add(kMinus);
         add(kPlus);
+        add(kMenu);
         for (int i = 0; i < count; i++) {
             vkCmdSetScissor(cmd, 0, 1, &scissors[i]);
             vkCmdDraw(cmd, 3, 1, 0, 0);

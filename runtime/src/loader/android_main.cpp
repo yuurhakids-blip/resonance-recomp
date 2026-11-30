@@ -378,6 +378,13 @@ void touch_changed() {
     publish();
 }
 
+void toggle_hud_panel() {
+    static uint32_t gestures = 0;
+    g_input.hud_gesture = static_cast<uint64_t>(g_input.touch_serial.load(std::memory_order_relaxed)) << 32 | ++gestures;
+    printf("[entrada] panel del HUD (BACK/M)\n");
+    fflush(stdout);
+}
+
 void latch_touch(uint64_t bit) {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -398,22 +405,16 @@ float window_h(android_app* app) {
              : (app && app->window ? static_cast<float>(ANativeWindow_getHeight(app->window)) : 1080.0f);
 }
 
-// AMotionEvent da coordenadas del espacio de pantalla, pero el presentador dibuja en el buffer del surface, que puede
-// estar girado. Convertimos con VK_SURFACE_TRANSFORM_*: 0x2=90°, 0x4=180°, 0x8=270° (0x1 es IDENTITY).
+// AMotionEvent y el swapchain del POCO X3 Pro tienen el mismo tamaño (2306x1080 en el log): no hay que girar nada.
+// El currentTransform del surface solo describe la rotación física del panel; aplicarla aquí desplazaba los dedos.
 void view_xy(android_app* app, float x, float y, float& vx, float& vy) {
     const float w = window_w(app), h = window_h(app);
-    const uint32_t rot = g_input.touch_view_rotation.load(std::memory_order_acquire) & 0xEu;
-    switch (rot) {
-        case 0x2: vx = y, vy = h - x; break;  // giro de 90° en sentido horario al presentar
-        case 0x4: vx = w - x, vy = h - y; break;
-        case 0x8: vx = w - y, vy = x; break;  // 270° (lo que usa el POCO X3 Pro)
-        default: vx = x, vy = y; break;
-    }
-    vx = std::clamp(vx, 0.0f, std::max(0.0f, w - 1.0f));
-    vy = std::clamp(vy, 0.0f, std::max(0.0f, h - 1.0f));
+    vx = std::clamp(x, 0.0f, std::max(0.0f, w - 1.0f));
+    vy = std::clamp(y, 0.0f, std::max(0.0f, h - 1.0f));
     static int logged = 0;
     if (logged++ < 3) {
-        printf("[entrada] view %gx%g rot %u: %.0f,%.0f -> %.0f,%.0f\n", w, h, rot, x, y, vx, vy);
+        printf("[entrada] view %gx%g rot %u: %.0f,%.0f -> %.0f,%.0f\n", w, h,
+               g_input.touch_view_rotation.load(std::memory_order_acquire), x, y, vx, vy);
         fflush(stdout);
     }
 }
@@ -970,13 +971,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             !(source & (AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK))) {
             // Android se queda con el gesto del borde derecho y a veces no nos da su ACTION_DOWN: por eso cualquier
             // BACK que no venga de un mando abre o cierra el panel. El BACK del mando sigue siendo el botón "-".
-            g_edge_touch_ns = 0;
-            if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
-                static uint32_t gestures = 0;
-                g_input.hud_gesture = static_cast<uint64_t>(g_input.touch_serial.load()) << 32 | ++gestures;
-                printf("[entrada] BACK: panel del HUD\n");
-                fflush(stdout);
-            }
+            if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) toggle_hud_panel();
             return 1;  // DOWN y UP: ni "-" ni cerrar la app
         }
         // La lectura (por posición o por nombre) solo cuenta para A/B/X/Y: las demás teclas (volumen, atrás, las de otros
@@ -1037,6 +1032,10 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             }
             if (!panel && g_touch_shown.load(std::memory_order_relaxed)) {
                 const int control = nnsdk::touch::hit(touch_layout(app), x, y);
+                if (control == nnsdk::touch::kMenu) {
+                    toggle_hud_panel();
+                    return 1;
+                }
                 if (control >= 0) {
                     if (TouchPointer* p = free_pointer()) {
                         p->id = id;

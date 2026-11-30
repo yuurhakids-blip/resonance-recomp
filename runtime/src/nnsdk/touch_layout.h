@@ -30,6 +30,7 @@ enum Control : int {
     kDpadDown,
     kDpadLeft,
     kDpadRight,
+    kMenu,
     kCount
 };
 
@@ -46,6 +47,7 @@ struct Layout {
     Circle left_stick{}, right_stick{};
     Circle face[4]{};  // A (derecha), B (abajo), X (arriba), Y (izquierda)
     Circle dpad[4]{};  // arriba, abajo, izquierda, derecha
+    Circle menu{};     // botón del panel de ajustes
     Rect l{}, zl{}, r{}, zr{}, minus{}, plus{};
 };
 
@@ -61,7 +63,7 @@ struct LayoutConfig {
 inline const char* control_name(int id) {
     static const char* names[kCount] = {"left_stick", "right_stick", "face_a", "face_b", "face_x", "face_y",
                                         "shoulder_l", "shoulder_zl", "shoulder_r", "shoulder_zr", "minus", "plus",
-                                        "dpad_up", "dpad_down", "dpad_left", "dpad_right"};
+                                        "dpad_up", "dpad_down", "dpad_left", "dpad_right", "menu"};
     return id >= 0 && id < kCount ? names[id] : "";
 }
 
@@ -95,6 +97,9 @@ inline Layout default_layout(float w, float h) {
     l.dpad[2] = {dx - dg, dy, dr};
     l.dpad[3] = {dx + dg, dy, dr};
 
+    // Botón del panel, dentro de la zona útil pero lejos del borde del gesto de atrás.
+    l.menu = {std::min(w - edge - 70.0f, w - 200.0f), std::max(78.0f, h * 0.075f), 44.0f};
+
     const float bw = std::max(96.0f, w * 0.085f);
     const float bh = std::max(44.0f, h * 0.075f);
     const float margin = std::max(24.0f, w * 0.035f);
@@ -127,6 +132,7 @@ inline bool in_rect(const Rect& r, float x, float y, float pad = 0.0f) {
 // Devuelve el control que empieza en (x, y), o kNone. Los botones tienen prioridad sobre los sticks para que el borde
 // de un stick no se coma un botón cercano.
 inline int hit(const Layout& l, float x, float y) {
+    if (in_circle(l.menu, x, y, 1.3f)) return kMenu;
     if (in_rect(l.l, x, y, 8)) return kShoulderL;
     if (in_rect(l.zl, x, y, 8)) return kShoulderZL;
     if (in_rect(l.r, x, y, 8)) return kShoulderR;
@@ -198,6 +204,11 @@ inline Rect bounds(const Layout& l, int control, float margin = 4.0f) {
             const float r = c.r * 1.18f + margin;
             return {c.x - r, c.y - r, r * 2, r * 2};
         }
+        case kMenu: {
+            const Circle& c = l.menu;
+            const float r = c.r * 1.3f + margin;
+            return {c.x - r, c.y - r, r * 2, r * 2};
+        }
         default: return {};
     }
 }
@@ -209,6 +220,7 @@ inline void control_center(const Layout& l, int id, float& x, float& y) {
     switch (id) {
         case kLeftStick: x = l.left_stick.x; y = l.left_stick.y; break;
         case kRightStick: x = l.right_stick.x; y = l.right_stick.y; break;
+        case kMenu: x = l.menu.x; y = l.menu.y; break;
         case kFaceA: case kFaceB: case kFaceX: case kFaceY: {
             const Circle& c = l.face[id - kFaceA]; x = c.x; y = c.y; break;
         }
@@ -249,6 +261,7 @@ inline Layout make_layout(float w, float h, const LayoutConfig* cfg) {
     circle(l.right_stick, kRightStick);
     for (int i = 0; i < 4; i++) circle(l.face[i], kFaceA + i);
     for (int i = 0; i < 4; i++) circle(l.dpad[i], kDpadUp + i);
+    circle(l.menu, kMenu);
     rect(l.l, kShoulderL);
     rect(l.zl, kShoulderZL);
     rect(l.r, kShoulderR);
