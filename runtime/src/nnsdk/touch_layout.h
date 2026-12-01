@@ -447,6 +447,20 @@ inline void scale_group(LayoutConfig& cfg, const Layout& l, int group, float fac
     }
 }
 
+// Botones del editor. Compartidos por el loader (que los toca) y el presentador (que los dibuja): centro abajo, donde
+// no se cruzan con los hombros ni con los botones -/+ (que viven en el centro de arriba).
+struct EditorButtons {
+    Rect save, reset;
+};
+inline EditorButtons editor_buttons(float w, float h) {
+    const float bw = std::clamp(w * 0.09f, 120.0f, 250.0f);
+    const float bh = std::clamp(h * 0.060f, 44.0f, 88.0f);
+    const float gap = bw * 0.25f;
+    const float y = h - bh - std::max(14.0f, h * 0.015f);
+    const float cx = w * 0.5f;
+    return {{cx - bw - gap * 0.5f, y, bw, bh}, {cx + gap * 0.5f, y, bw, bh}};
+}
+
 // Para el editor: control más cercano al dedo, con un margen generoso (los pulgares no son precisos).
 inline int nearest_control(const Layout& l, float x, float y, float max_dist = 180.0f) {
     int best = kNone;

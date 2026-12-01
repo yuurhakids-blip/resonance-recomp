@@ -16,6 +16,13 @@ struct NnsdkTouchPoint {
     std::atomic<int32_t> rotation_angle{0};
 };
 
+constexpr int kNnsdkTouchControlCount = 32;
+// Copia en memoria de touch_layout.txt: el editor la actualiza mientras se arrastra y el presentador la lee sin tocar la
+// SD en cada MOVE (eso era lo que hacía que el editor fuera a tirones). El archivo solo se escribe al soltar o con SAVE.
+struct NnsdkLayoutSlot {
+    std::atomic<float> x{-1.0f}, y{-1.0f}, scale{1.0f};
+};
+
 // Mando de la Flip, ya en términos de la Switch: lo escribe el loader con los eventos de Android y lo
 // lee nn::hid (modo portátil).
 struct NnsdkInput {
@@ -48,10 +55,17 @@ struct NnsdkInput {
     std::atomic<int32_t> touch_sticks[4] = {};     // sticks virtuales, igual que sticks[], solo para dibujar
     // El loader no procesa los controles táctiles mientras el panel del HUD está abierto (lo escribe nvn/hud.cpp).
     std::atomic<uint32_t> hud_panel_open{0};
-    // Editor de disposición desde el panel: el loader mueve/escala controles en vez de pulsarlos y guarda
-    // <datos>/touch_layout.txt. El presentador recarga el archivo cuando cambia touch_layout_serial.
+    // Editor de disposición desde el panel: el loader mueve/escala controles en vez de pulsarlos. La configuración viva
+    // viaja por touch_layout_slots (memoria del proceso); <datos>/touch_layout.txt solo se escribe al soltar o con SAVE.
     std::atomic<uint32_t> touch_layout_edit{0};
     std::atomic<uint32_t> touch_layout_serial{0};
+    // Seqlock para publicar LayoutConfig sin carreras: impar = escribiendo, par = estable. touch_layout_serial sube
+    // después, para que el presentador sepa que hay una versión nueva que leer.
+    std::atomic<uint32_t> touch_layout_shared_serial{0};
+    NnsdkLayoutSlot touch_layout_slots[kNnsdkTouchControlCount];
+    // Resultado del último intento de guardar: 0 nada, 1 guardado, -1 error. El editor lo muestra en el botón SAVE
+    // (SAVED / ERROR) para que no haya que adivinar si se escribió el archivo.
+    std::atomic<int32_t> touch_layout_save_result{0};
     // El panel "Restablecer controles" sube este contador; el loader borra touch_layout.txt y vuelve a la disposición
     // de fábrica sin hace falta reiniciar la app.
     std::atomic<uint32_t> touch_layout_reset{0};

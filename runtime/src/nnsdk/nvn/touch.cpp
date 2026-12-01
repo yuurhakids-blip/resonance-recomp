@@ -26,7 +26,7 @@ namespace {
 using namespace nnsdk::touch;
 
 constexpr int kStaging = 8;  // anillo de staging: el upload cambia poco, pero con LSFG hay varios frames en vuelo
-constexpr int kMaxScissor = 23;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + botón del panel + 2 grupos del editor
+constexpr int kMaxScissor = 27;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + menú + 2 grupos + SAVE/RESET
 
 struct Color {
     uint8_t r, g, b, a;
@@ -49,6 +49,8 @@ constexpr Color kButtonPressedEdge{255, 255, 255, 255};
 constexpr Color kText{255, 255, 255, 255};
 constexpr Color kTextDark{10, 12, 18, 255};
 constexpr Color kGroupEdge{255, 220, 90, 220};  // marco del editor: A/B/X/Y y la cruceta van juntos
+constexpr Color kResetEdge{255, 130, 110, 245};  // botón RESET del editor / error al guardar
+constexpr Color kSavedEdge{120, 230, 140, 245};  // el botón SAVE cambia a SAVED al escribir el archivo
 constexpr Color kFace[4] = {
     {232, 74, 74, 235},   // A
     {246, 206, 74, 235},  // B
@@ -624,7 +626,23 @@ private:
     void refresh_config(NnsdkInput& in) {
         const uint32_t serial = in.touch_layout_serial.load(std::memory_order_acquire);
         if (serial == loaded_layout_serial_) return;
-        load_layout_config(layout_config_path().c_str(), config_);
+        // Seqlock: el loader escribe los 17 controles y sube touch_layout_shared_serial. Esto evita tocar la SD en cada
+        // MOVE del editor (la causa de que arrastrar y escalar fuera pesado).
+        LayoutConfig next;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            const uint32_t before = in.touch_layout_shared_serial.load(std::memory_order_acquire);
+            if (before & 1u) continue;
+            for (int i = 0; i < kCount; i++) {
+                next.e[i].x = in.touch_layout_slots[i].x.load(std::memory_order_relaxed);
+                next.e[i].y = in.touch_layout_slots[i].y.load(std::memory_order_relaxed);
+                next.e[i].scale = in.touch_layout_slots[i].scale.load(std::memory_order_relaxed);
+            }
+            const uint32_t after = in.touch_layout_shared_serial.load(std::memory_order_acquire);
+            if (before == after) {
+                config_ = next;
+                break;
+            }
+        }
         loaded_layout_serial_ = serial;
     }
 
@@ -716,6 +734,20 @@ private:
                 cv.round_rect_outline(X(r.x), Y(r.y), X(r.w), Y(r.h), R(14.0f), std::max(2.0f, R(2.5f)), kGroupEdge);
             }
         }
+        // Barra del editor: guardar y restablecer sin salir del modo edición.
+        if (in.touch_layout_edit.load(std::memory_order_acquire)) {
+            const EditorButtons eb = editor_buttons(extent.width, extent.height);
+            const float border = std::max(2.0f, R(2.5f));
+            const auto button = [&](const Rect& r, const char* label, Color edge) {
+                const float x = X(r.x), y = Y(r.y), w = X(r.w), h = Y(r.h);
+                cv.round_rect_border(x, y, w, h, std::max(6.0f, R(12.0f)), border, edge, kButtonFill);
+                cv.text_center(x + w * 0.5f, y + h * 0.5f, font + 1, label, kText);
+            };
+            const int32_t save_result = in.touch_layout_save_result.load(std::memory_order_relaxed);
+            button(eb.save, save_result > 0 ? "SAVED" : save_result < 0 ? "ERROR" : "SAVE",
+                   save_result > 0 ? kSavedEdge : save_result < 0 ? kResetEdge : kButtonEdge);
+            button(eb.reset, "RESET", kResetEdge);
+        }
     }
 
     void upload(VkCommandBuffer cmd) {
@@ -785,9 +817,12 @@ private:
         add(kMinus);
         add(kPlus);
         add(kMenu);
-        if (edit) {  // los marcos de grupo también necesitan su scissor
+        if (edit) {  // los marcos de grupo y la barra SAVE/RESET también necesitan su scissor
             add_rect(group_bounds(l, kGroupFace, 16.0f));
             add_rect(group_bounds(l, kGroupDpad, 16.0f));
+            const EditorButtons eb = editor_buttons(static_cast<float>(extent.width), static_cast<float>(extent.height));
+            add_rect(eb.save);
+            add_rect(eb.reset);
         }
         for (int i = 0; i < count; i++) {
             vkCmdSetScissor(cmd, 0, 1, &scissors[i]);

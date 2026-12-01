@@ -573,8 +573,11 @@ private:
     // El editor necesita la pantalla entera: cerramos el panel para que el loader reciba los dedos y pueda mover los
     // controles. El mismo gesto del borde derecho lo vuelve a abrir para salir del editor.
     void set_layout_edit(bool on) {
-        if (NnsdkInput* in = nnsdk::host().input)
+        if (NnsdkInput* in = nnsdk::host().input) {
             in->touch_layout_edit.store(on ? 1 : 0, std::memory_order_release);
+            in->touch_layout_save_result.store(0, std::memory_order_release);  // no arrastrar SAVED/ERROR de la sesión anterior
+            in->touch_controls_serial.fetch_add(1, std::memory_order_release);
+        }
         panel_dirty_ = true;
         set_panel(false, 0);
         NVN_LOG("hud: editor de controles %s\n", on ? "activado" : "desactivado");

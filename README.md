@@ -97,9 +97,11 @@ may stutter while its shaders are translated and compiled; they are cached for t
 - **Edit the layout.** *Edit controls* in the settings panel closes the panel and enters the editor. A/B/X/Y and the
   D-pad move as one group (a yellow outline marks each group); the sticks, shoulders, +/- and **M** move individually.
   Drag with one finger to move, or use two fingers to pinch and resize the selected group. The panel also has *Smaller
-  controls* and *Bigger controls* to resize everything by 10% at a time. Changes are saved atomically to
-  `touch_layout.txt` in the game folder and applied immediately. Swipe in from the right edge again and tap the switch to
-  leave the editor.
+  controls* and *Bigger controls* to resize everything by 10% at a time. The **SAVE** button at the bottom of the editor
+  writes the layout to `touch_layout.txt` in the game folder; **RESET** deletes that file and returns to the default
+  layout without leaving the editor. Positions are also saved automatically when you let go, and the editor redraws from
+  memory while you drag (no SD writes on every movement, so moving and pinching stay smooth). Swipe in from the right
+  edge again and tap the switch to leave the editor.
 - **Settings panel.** Swipe in from the right edge of the screen (the system's back gesture, the one that shows an arrow)
   and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered), *TV mode* and *Change
   folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
@@ -209,10 +211,11 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
    (un marco amarillo marca cada grupo); los sticks, los hombros, +/- y **M** se mueven por separado. Arrastra con un dedo
    para mover o usa dos dedos sobre el grupo para cambiar su tamaño. Tocar sin arrastrar ya no mueve nada: hace falta un
    desplazamiento de al menos 12 px. En el mismo panel, *Controles más pequeños* y *Controles más grandes* cambian el
-   tamaño de todos de 10% en 10%. Cada cambio se guarda de forma atómica en `touch_layout.txt` dentro de la carpeta del
-   juego y se aplica al instante. Desliza de nuevo desde el borde derecho y toca el interruptor para salir. Si la
-   disposición quedó rara, toca *Restablecer controles* en el mismo panel: borra `touch_layout.txt` y vuelve a la original
-   sin reiniciar la app.
+   tamaño de todos de 10% en 10%. Abajo del editor están **SAVE** (guarda `touch_layout.txt` en la carpeta del juego) y
+   **RESET** (borra ese archivo y vuelve a la disposición original sin salir del editor). También se guarda solo al soltar
+   el dedo; mientras arrastras o pellizcas, el presentador usa la configuración en memoria, sin escribir en la SD en cada
+   movimiento (así el editor no va a tirones). Desliza de nuevo desde el borde derecho y toca el interruptor para salir.
+   Si la disposición quedó rara, *Restablecer controles* en el mismo panel hace lo mismo desde fuera del editor.
 - En GitHub Actions, el flujo **build apk** compila la APK en cada push a `main` y deja el artefacto
   `resonanceport-<commit>` con la APK y su SHA-256; las etiquetas `v*` publican una release firmada.
 - En ese panel también está *Guardar reporte*: el log, una captura del momento en que abriste el panel e información del

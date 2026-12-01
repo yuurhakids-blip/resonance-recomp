@@ -256,8 +256,8 @@ std::atomic<int32_t> g_touch_sticks[4] = {};
 TouchPointer g_touch_pointers[kMaxTouchPointers];
 int64_t g_last_gamepad_check_ns = 0;
 
-// Disposición editable desde el panel: el loader mueve los controles con un dedo y los escala con dos. Se guarda en
-// <datos>/touch_layout.txt y el presentador vuelve a leerlo cuando sube touch_layout_serial.
+// Disposición editable desde el panel: el loader mueve los controles con un dedo y los escala con dos. La copia viva se
+// publica en memoria (publish_touch_layout) y solo se escribe <datos>/touch_layout.txt al soltar o con el botón SAVE.
 nnsdk::touch::LayoutConfig g_touch_layout_cfg;
 struct LayoutEditor {
     int control = nnsdk::touch::kNone;
@@ -430,8 +430,10 @@ nnsdk::touch::Layout touch_layout(android_app* app) {
 
 void save_touch_layout() {
     const std::string path = nnsdk::touch::layout_config_path();
-    if (nnsdk::touch::save_layout_config(path.c_str(), g_touch_layout_cfg)) {
-        g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
+    const bool ok = nnsdk::touch::save_layout_config(path.c_str(), g_touch_layout_cfg);
+    g_input.touch_layout_save_result.store(ok ? 1 : -1, std::memory_order_release);
+    g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);  // refresca el botón SAVE/SAVED/ERROR
+    if (ok) {
         printf("[entrada] disposición táctil guardada: %s\n", path.c_str());
     } else {
         printf("[entrada] no se pudo guardar la disposición táctil: %s\n", path.c_str());
@@ -439,7 +441,34 @@ void save_touch_layout() {
     fflush(stdout);
 }
 
+// Publica la configuración viva para el presentador. Es memoria compartida del proceso, no disco: se puede llamar en
+// cada MOVE sin que el editor se arrastre.
+void publish_touch_layout() {
+    g_input.touch_layout_save_result.store(0, std::memory_order_release);  // cualquier cambio oculta SAVED/ERROR
+    auto& serial = g_input.touch_layout_shared_serial;
+    serial.fetch_add(1, std::memory_order_release);  // impar: escribiendo
+    for (int i = 0; i < nnsdk::touch::kCount; i++) {
+        const nnsdk::touch::LayoutEntry& e = g_touch_layout_cfg.e[i];
+        g_input.touch_layout_slots[i].x.store(e.x, std::memory_order_relaxed);
+        g_input.touch_layout_slots[i].y.store(e.y, std::memory_order_relaxed);
+        g_input.touch_layout_slots[i].scale.store(e.scale, std::memory_order_relaxed);
+    }
+    serial.fetch_add(1, std::memory_order_release);  // par: estable
+    g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
+}
+
 void reset_layout_editor() { g_layout_editor = LayoutEditor{}; }
+
+void reset_touch_layout_now() {
+    reset_layout_editor();
+    g_touch_layout_cfg = nnsdk::touch::LayoutConfig{};
+    g_input.touch_size_delta.store(0, std::memory_order_release);
+    unlink(nnsdk::touch::layout_config_path().c_str());
+    unlink((nnsdk::touch::layout_config_path() + ".tmp").c_str());
+    publish_touch_layout();
+    printf("[entrada] disposición táctil restablecida\n");
+    fflush(stdout);
+}
 
 // Al salir del editor (soltar el último dedo, cancelar o apagar el interruptor) se guarda lo que se haya movido.
 void finish_layout_editor() {
@@ -452,6 +481,7 @@ void apply_touch_size(int steps) {
     const float factor = std::pow(1.1f, static_cast<float>(steps));
     for (int i = 0; i < nnsdk::touch::kCount; i++)
         g_touch_layout_cfg.e[i].scale = nnsdk::touch::clip_scale(g_touch_layout_cfg.e[i].scale * factor);
+    publish_touch_layout();
     save_touch_layout();
 }
 
@@ -463,6 +493,15 @@ float editor_pinch() {
 void layout_edit_down(android_app* app, int32_t id, float x, float y) {
     auto& e = g_layout_editor;
     if (e.pointer < 0) {
+        const nnsdk::touch::EditorButtons buttons = nnsdk::touch::editor_buttons(window_w(app), window_h(app));
+        if (nnsdk::touch::in_rect(buttons.save, x, y)) {
+            save_touch_layout();
+            return;
+        }
+        if (nnsdk::touch::in_rect(buttons.reset, x, y)) {
+            reset_touch_layout_now();
+            return;
+        }
         const int c = nnsdk::touch::nearest_control(touch_layout(app), x, y, std::max(140.0f, window_h(app) * 0.10f));
         if (c < 0) return;
         const int group = nnsdk::touch::editor_group(c);
@@ -506,7 +545,7 @@ void layout_edit_move(android_app* app, int32_t id, float x, float y) {
     } else {
         return;
     }
-    save_touch_layout();
+    publish_touch_layout();
 }
 
 void layout_edit_up(int32_t id) {
@@ -1225,14 +1264,7 @@ void on_cmd(android_app* app, int32_t cmd) {
         static uint32_t layout_reset_seen = 0;
         if (const uint32_t r = g_input.touch_layout_reset.load(std::memory_order_acquire); r != layout_reset_seen) {
             layout_reset_seen = r;
-            reset_layout_editor();
-            g_touch_layout_cfg = nnsdk::touch::LayoutConfig{};
-            g_input.touch_size_delta.store(0, std::memory_order_release);
-            unlink(nnsdk::touch::layout_config_path().c_str());
-            unlink((nnsdk::touch::layout_config_path() + ".tmp").c_str());
-            g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
-            printf("[entrada] disposición táctil restablecida\n");
-            fflush(stdout);
+            reset_touch_layout_now();
         }
         if (const int32_t steps = g_input.touch_size_delta.exchange(0, std::memory_order_acq_rel); steps != 0)
             apply_touch_size(steps);
@@ -1357,7 +1389,7 @@ void android_main(android_app* app) {
     const std::string layout_file = nnsdk::touch::layout_config_path();
     if (nnsdk::touch::load_layout_config(layout_file.c_str(), g_touch_layout_cfg))
         printf("[entrada] disposición táctil cargada: %s\n", layout_file.c_str());
-    g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
+    publish_touch_layout();
     fflush(stdout);
     update_touch_controls(app);
 
