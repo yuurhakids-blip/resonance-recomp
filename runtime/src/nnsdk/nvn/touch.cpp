@@ -26,7 +26,7 @@ namespace {
 using namespace nnsdk::touch;
 
 constexpr int kStaging = 8;  // anillo de staging: el upload cambia poco, pero con LSFG hay varios frames en vuelo
-constexpr int kMaxScissor = 27;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + menú + 2 grupos + SAVE/RESET
+constexpr int kMaxScissor = 28;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + menú + 2 grupos + SAVE/RESET/EXIT
 
 struct Color {
     uint8_t r, g, b, a;
@@ -51,6 +51,7 @@ constexpr Color kTextDark{10, 12, 18, 255};
 constexpr Color kGroupEdge{255, 220, 90, 220};  // marco del editor: A/B/X/Y y la cruceta van juntos
 constexpr Color kResetEdge{255, 130, 110, 245};  // botón RESET del editor / error al guardar
 constexpr Color kSavedEdge{120, 230, 140, 245};  // el botón SAVE cambia a SAVED al escribir el archivo
+constexpr Color kExitEdge{120, 185, 255, 245};   // botón EXIT del editor
 constexpr Color kFace[4] = {
     {232, 74, 74, 235},   // A
     {246, 206, 74, 235},  // B
@@ -741,12 +742,15 @@ private:
             const auto button = [&](const Rect& r, const char* label, Color edge) {
                 const float x = X(r.x), y = Y(r.y), w = X(r.w), h = Y(r.h);
                 cv.round_rect_border(x, y, w, h, std::max(6.0f, R(12.0f)), border, edge, kButtonFill);
-                cv.text_center(x + w * 0.5f, y + h * 0.5f, font + 1, label, kText);
+                // RESET ocupa 5 letras: en pantallas pequeñas baja un punto la escala para no salirse del botón.
+                const int label_scale = std::max(1, std::min(font + 1, static_cast<int>((w - 8.0f) / 29.0f)));
+                cv.text_center(x + w * 0.5f, y + h * 0.5f, label_scale, label, kText);
             };
             const int32_t save_result = in.touch_layout_save_result.load(std::memory_order_relaxed);
             button(eb.save, save_result > 0 ? "SAVED" : save_result < 0 ? "ERROR" : "SAVE",
                    save_result > 0 ? kSavedEdge : save_result < 0 ? kResetEdge : kButtonEdge);
             button(eb.reset, "RESET", kResetEdge);
+            button(eb.exit, "EXIT", kExitEdge);
         }
     }
 
@@ -823,6 +827,7 @@ private:
             const EditorButtons eb = editor_buttons(static_cast<float>(extent.width), static_cast<float>(extent.height));
             add_rect(eb.save);
             add_rect(eb.reset);
+            add_rect(eb.exit);
         }
         for (int i = 0; i < count; i++) {
             vkCmdSetScissor(cmd, 0, 1, &scissors[i]);

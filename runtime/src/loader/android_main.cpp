@@ -476,6 +476,16 @@ void finish_layout_editor() {
     reset_layout_editor();
 }
 
+// Cerrar el editor sin abrir el panel: guarda si quedó algún movimiento pendiente y devuelve los controles al juego.
+void exit_touch_layout_editor() {
+    finish_layout_editor();
+    g_input.touch_layout_edit.store(0, std::memory_order_release);
+    g_input.touch_layout_save_result.store(0, std::memory_order_release);
+    g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);
+    printf("[entrada] editor de controles cerrado\n");
+    fflush(stdout);
+}
+
 void apply_touch_size(int steps) {
     if (!steps) return;
     const float factor = std::pow(1.1f, static_cast<float>(steps));
@@ -500,6 +510,10 @@ void layout_edit_down(android_app* app, int32_t id, float x, float y) {
         }
         if (nnsdk::touch::in_rect(buttons.reset, x, y)) {
             reset_touch_layout_now();
+            return;
+        }
+        if (nnsdk::touch::in_rect(buttons.exit, x, y)) {
+            exit_touch_layout_editor();
             return;
         }
         const int c = nnsdk::touch::nearest_control(touch_layout(app), x, y, std::max(140.0f, window_h(app) * 0.10f));
