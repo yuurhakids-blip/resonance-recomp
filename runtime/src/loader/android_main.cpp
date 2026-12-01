@@ -433,8 +433,10 @@ void save_touch_layout() {
     if (nnsdk::touch::save_layout_config(path.c_str(), g_touch_layout_cfg)) {
         g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
         printf("[entrada] disposición táctil guardada: %s\n", path.c_str());
-        fflush(stdout);
+    } else {
+        printf("[entrada] no se pudo guardar la disposición táctil: %s\n", path.c_str());
     }
+    fflush(stdout);
 }
 
 void reset_layout_editor() { g_layout_editor = LayoutEditor{}; }
