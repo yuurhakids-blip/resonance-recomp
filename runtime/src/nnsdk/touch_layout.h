@@ -55,9 +55,11 @@ struct Layout {
 // x < 0 significa "usa el sitio de fábrica" (para no depender del tamaño de pantalla al guardar).
 struct LayoutEntry {
     float x = -1.0f, y = -1.0f, scale = 1.0f;
+    float alpha = 1.0f;  // opacidad de este control; se multiplica por global_alpha al dibujar
 };
 struct LayoutConfig {
     LayoutEntry e[kCount];
+    float global_alpha = 1.0f;  // opacidad de todos los controles a la vez
 };
 
 inline const char* control_name(int id) {
@@ -215,6 +217,12 @@ inline Rect bounds(const Layout& l, int control, float margin = 4.0f) {
 
 inline float clip01(float v) { return std::clamp(v, 0.0f, 1.0f); }
 inline float clip_scale(float v) { return std::clamp(v, 0.55f, 2.0f); }
+// Nunca invisible del todo: a 0.15 el control apenas se ve pero sigue siendo localizable al buscarlo con el dedo.
+inline float clip_alpha(float v) { return std::clamp(v, 0.15f, 1.0f); }
+inline float control_alpha(const LayoutConfig& cfg, int id) {
+    const float a = id >= 0 && id < kCount ? cfg.global_alpha * cfg.e[id].alpha : cfg.global_alpha;
+    return std::max(0.08f, clip01(a));  // aunque bajen los dos factores, el control sigue siendo visible
+}
 
 inline void control_center(const Layout& l, int id, float& x, float& y) {
     switch (id) {
@@ -284,20 +292,30 @@ inline bool load_layout_config(const char* path, LayoutConfig& cfg) {
     if (!f) return false;
     char line[256];
     bool any = false, versioned = false;
+    float global = 1.0f;
     while (fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, "# touch_layout v2", 17)) versioned = true;
+        if (!strncmp(line, "# touch_layout v2", 17) || !strncmp(line, "# touch_layout v3", 17)) versioned = true;
+        // v3 guarda la opacidad global aquí; un v2 (o un archivo sin esta línea) sigue siendo totalmente opaco.
+        if (!strncmp(line, "# alpha_global", 14)) {
+            float a = 1.0f;
+            if (sscanf(line + 14, "%f", &a) == 1 && std::isfinite(a)) global = clip_alpha(a);
+            continue;
+        }
         if (line[0] == '#' || line[0] == '\n') continue;
         int id = -1;
-        float x = 0, y = 0, s = 1;
-        if (sscanf(line, "%d %f %f %f", &id, &x, &y, &s) != 4) continue;
+        float x = 0, y = 0, s = 1, a = 1;
+        const int fields = sscanf(line, "%d %f %f %f %f", &id, &x, &y, &s, &a);
+        if (fields != 4 && fields != 5) continue;
         if (id < 0 || id >= kCount) continue;
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(s)) continue;
         cfg.e[id].x = x < 0.0f ? -1.0f : clip01(x);  // -1: deja el sitio de fábrica para esa resolución
         cfg.e[id].y = y < 0.0f ? -1.0f : clip01(y);
         cfg.e[id].scale = clip_scale(s);
+        cfg.e[id].alpha = fields == 5 && std::isfinite(a) ? clip_alpha(a) : 1.0f;
         any = true;
     }
     fclose(f);
+    cfg.global_alpha = global;
     return any && versioned;  // un archivo de una versión anterior se descarta: sus coordenadas están mal escaladas
 }
 
@@ -307,11 +325,13 @@ inline bool save_layout_config(const char* path, const LayoutConfig& cfg) {
     const std::string tmp = std::string(path) + ".tmp";
     FILE* f = fopen(tmp.c_str(), "we");
     if (!f) return false;
-    fprintf(f, "# touch_layout v2\n");
-    fprintf(f, "# Controles tactiles: id x y escala (x e y normalizados, 0..1; -1 = sitio de fabrica).\n");
+    fprintf(f, "# touch_layout v3\n");
+    fprintf(f, "# alpha_global %.4f  # opacidad de todos los controles (0.15..1)\n", clip_alpha(cfg.global_alpha));
+    fprintf(f, "# Controles tactiles: id x y escala opacidad (x e y normalizados, 0..1; -1 = sitio de fabrica).\n");
     for (int i = 0; i < kCount; i++) {
         const LayoutEntry& e = cfg.e[i];
-        fprintf(f, "%2d %.6f %.6f %.4f  # %s\n", i, e.x, e.y, clip_scale(e.scale), control_name(i));
+        fprintf(f, "%2d %.6f %.6f %.4f %.4f  # %s\n", i, e.x, e.y, clip_scale(e.scale), clip_alpha(e.alpha),
+                control_name(i));
     }
     const bool ok = fflush(f) == 0;
     if (fclose(f) != 0 || !ok) {
@@ -447,21 +467,33 @@ inline void scale_group(LayoutConfig& cfg, const Layout& l, int group, float fac
     }
 }
 
+// Opacidad de un grupo del editor: A/B/X/Y y la cruceta cambian juntos; el resto, uno por uno.
+inline void alpha_group(LayoutConfig& cfg, int group, float factor) {
+    if (!(factor > 0.0f) || !std::isfinite(factor)) return;
+    int ids[4];
+    const int n = group_controls(group, ids);
+    for (int i = 0; i < n; i++) cfg.e[ids[i]].alpha = clip_alpha(cfg.e[ids[i]].alpha * factor);
+}
+
 // Botones del editor. Compartidos por el loader (que los toca) y el presentador (que los dibuja): centro abajo, donde
-// no se cruzan con los hombros ni con los botones -/+ (que viven en el centro de arriba).
+// no se cruzan con los hombros ni con los botones -/+ (que viven en el centro de arriba). A-/A+ cambian la opacidad
+// del último control elegido (o del grupo, en A/B/X/Y y la cruceta).
 struct EditorButtons {
-    Rect save, reset, exit;
+    Rect alpha_less, alpha_more, save, reset, exit;
 };
 inline EditorButtons editor_buttons(float w, float h) {
-    const float bw = std::clamp(w * 0.09f, 150.0f, 260.0f);
+    const float bw = std::clamp(w * 0.075f, 140.0f, 220.0f);
     const float bh = std::clamp(h * 0.060f, 44.0f, 88.0f);
-    const float gap = bw * 0.25f;
+    const float gap = bw * 0.18f;
     const float y = h - bh - std::max(14.0f, h * 0.015f);
-    const float total = bw * 3.0f + gap * 2.0f;
+    const float total = bw * 5.0f + gap * 4.0f;
     const float x = w * 0.5f - total * 0.5f;
+    const float step = bw + gap;
     return {{x, y, bw, bh},
-            {x + bw + gap, y, bw, bh},
-            {x + (bw + gap) * 2.0f, y, bw, bh}};
+            {x + step, y, bw, bh},
+            {x + step * 2.0f, y, bw, bh},
+            {x + step * 3.0f, y, bw, bh},
+            {x + step * 4.0f, y, bw, bh}};
 }
 
 // Para el editor: control más cercano al dedo, con un margen generoso (los pulgares no son precisos).

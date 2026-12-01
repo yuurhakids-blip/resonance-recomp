@@ -1,5 +1,5 @@
 #pragma once
-// Contador de FPS arriba a la izquierda: solo el número de frames en pantalla por segundo (con los generados de
+// Contador de FPS arriba en el centro: solo el número de frames en pantalla por segundo (con los generados de
 // LSFG), pequeño y en color (verde a su ritmo, amarillo corto, rojo mal). Lo dibuja la CPU en un buffer pequeño que se
 // copia tal cual sobre la imagen del swapchain, después del escalado del frame. <datos>/sin_fps lo oculta en vivo.
 // Panel de ajustes: un cajón de un tercio de la pantalla que sale del borde derecho, con una fila por ajuste (hoy, el

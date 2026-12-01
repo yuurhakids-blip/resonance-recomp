@@ -20,7 +20,7 @@ constexpr int kNnsdkTouchControlCount = 32;
 // Copia en memoria de touch_layout.txt: el editor la actualiza mientras se arrastra y el presentador la lee sin tocar la
 // SD en cada MOVE (eso era lo que hacía que el editor fuera a tirones). El archivo solo se escribe al soltar o con SAVE.
 struct NnsdkLayoutSlot {
-    std::atomic<float> x{-1.0f}, y{-1.0f}, scale{1.0f};
+    std::atomic<float> x{-1.0f}, y{-1.0f}, scale{1.0f}, alpha{1.0f};
 };
 
 // Mando de la Flip, ya en términos de la Switch: lo escribe el loader con los eventos de Android y lo
@@ -63,6 +63,11 @@ struct NnsdkInput {
     // después, para que el presentador sepa que hay una versión nueva que leer.
     std::atomic<uint32_t> touch_layout_shared_serial{0};
     NnsdkLayoutSlot touch_layout_slots[kNnsdkTouchControlCount];
+    // Opacidad global y opacidad de cada control se leen aquí sin tocar el archivo (como x/y/escala).
+    std::atomic<float> touch_global_alpha{1.0f};
+    // Grupo elegido en el editor (-1 = ninguno) para resaltarlo y para los botones A-/A+. touch_controls_serial sube
+    // cuando cambia, así que el overlay se redibuja sin esperar a un movimiento.
+    std::atomic<int32_t> touch_selected_group{-1};
     // Resultado del último intento de guardar: 0 nada, 1 guardado, -1 error. El editor lo muestra en el botón SAVE
     // (SAVED / ERROR) para que no haya que adivinar si se escribió el archivo.
     std::atomic<int32_t> touch_layout_save_result{0};
@@ -71,6 +76,8 @@ struct NnsdkInput {
     std::atomic<uint32_t> touch_layout_reset{0};
     // Botones de tamaño del panel: +1 agranda todos los controles un 10 %, -1 los encoge. El loader consume la suma.
     std::atomic<int32_t> touch_size_delta{0};
+    // Botones de opacidad del panel: +1 hace todos los controles un 10 % más transparentes, -1 más opacos.
+    std::atomic<int32_t> touch_alpha_delta{0};
     // Tamaño real del swapchain, publicado por el presentador. El loader hit-testea con estas medidas, no con las de
     // ANativeWindow: en algunos móviles (POCO X3 Pro) difieren y los controles salían desplazados.
     std::atomic<uint32_t> touch_view_width{0}, touch_view_height{0};

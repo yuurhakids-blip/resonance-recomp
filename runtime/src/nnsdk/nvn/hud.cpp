@@ -47,8 +47,8 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
     return UINT32_MAX;
 }
 
-constexpr uint32_t kW = 44, kH = 26;       // en píxeles del swapchain (1920x1080): solo el número, que no estorbe
-constexpr int32_t kX = 8, kY = 8;          // esquina superior izquierda
+constexpr uint32_t kW = 44, kH = 26;       // en píxeles del swapchain: solo el número, que no estorbe
+constexpr int32_t kY = 8;                  // arriba; la x se calcula para centrarlo en el swapchain
 constexpr uint32_t kRing = 12;             // buffers: más que presentaciones en vuelo (3 reales + 3 de LSFG)
 // El panel de ajustes (ver hud.h): un cajón que sale del borde derecho, de un tercio del ancho de la pantalla y toda su
 // altura, con una fila por ajuste.
@@ -411,13 +411,15 @@ public:
         const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
         if (!bgra && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) return;
         if (capture_wanted_) capture_wanted_ = false, record_capture(cmd, image, extent, bgra);  // antes de dibujar nada encima
-        if (!hidden_ && extent.width >= kX + kW && extent.height >= kY + kH && (!buffers_.empty() || create(buffers_, kW, kH))) {
+        const int32_t x = std::max<int32_t>(0, (static_cast<int32_t>(extent.width) - static_cast<int32_t>(kW)) / 2);
+        if (!hidden_ && extent.width >= kW && extent.height >= static_cast<uint32_t>(kY + kH) &&
+            (!buffers_.empty() || create(buffers_, kW, kH))) {
             Buffer& b = buffers_[next_];
             next_ = (next_ + 1) % kRing;
             draw(reinterpret_cast<Rgba*>(b.data), bgra);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageOffset = {kX, kY, 0};
+            region.imageOffset = {x, kY, 0};
             region.imageExtent = {kW, kH, 1};
             vkCmdCopyBufferToImage(cmd, b.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         }
@@ -462,7 +464,10 @@ private:
     // Las filas del panel, en orden: el contador de FPS siempre; el modo TV si el port lo tiene; cambiar de carpeta si
     // la app tiene pantalla de inicio; y en las APKs publicadas, guardar reporte, los avisos de versión y, si hay una
     // versión nueva, descargarla.
-    enum RowId { kRowFps, kRowLayout, kRowReset, kRowSmaller, kRowBigger, kRowTv, kRowFolder, kRowReport, kRowUpdates, kRowDownload };
+    enum RowId {
+        kRowFps, kRowLayout, kRowReset, kRowSmaller, kRowBigger, kRowTransparent, kRowOpaque, kRowTv, kRowFolder,
+        kRowReport, kRowUpdates, kRowDownload
+    };
     int rows(RowId* out) const {
         int n = 0;
         out[n++] = kRowFps;
@@ -471,6 +476,8 @@ private:
             out[n++] = kRowReset;
             out[n++] = kRowSmaller;
             out[n++] = kRowBigger;
+            out[n++] = kRowTransparent;
+            out[n++] = kRowOpaque;
         }
         if (has_tv()) out[n++] = kRowTv;
         if (has_setup()) out[n++] = kRowFolder;
@@ -553,6 +560,8 @@ private:
                             else if (ids[row] == kRowReset) reset_touch_layout();
                             else if (ids[row] == kRowSmaller) size_step(-1);
                             else if (ids[row] == kRowBigger) size_step(1);
+                            else if (ids[row] == kRowTransparent) alpha_step(1);
+                            else if (ids[row] == kRowOpaque) alpha_step(-1);
                             else if (ids[row] == kRowTv) set_tv(!tv_);
                             else if (ids[row] == kRowFolder) set_choose_folder(!choose_folder_);
                             else if (ids[row] == kRowReport) start_report();
@@ -595,6 +604,11 @@ private:
         if (NnsdkInput* in = nnsdk::host().input) in->touch_size_delta.fetch_add(delta, std::memory_order_release);
         panel_dirty_ = true;
         NVN_LOG("hud: tamaño de controles %s\n", delta < 0 ? "menos" : "más");
+    }
+    void alpha_step(int delta) {
+        if (NnsdkInput* in = nnsdk::host().input) in->touch_alpha_delta.fetch_add(delta, std::memory_order_release);
+        panel_dirty_ = true;
+        NVN_LOG("hud: opacidad de controles %s\n", delta > 0 ? "menos" : "más");
     }
     void set_hidden(bool hidden) {
         hidden_ = hidden;
@@ -990,15 +1004,18 @@ private:
             const char* hint_en;
             bool on;
         };
-        const Row all[] = {{"CONTADOR DE FPS", "FPS COUNTER", nullptr, nullptr, !hidden_},
-                           {"EDITAR CONTROLES", "EDIT CONTROLS", "A/B/X/Y Y CRUCETA VAN JUNTOS; PIZCA = TAMANO",
-                            "A/B/X/Y AND D-PAD MOVE TOGETHER; PINCH = SIZE", layout_edit()},
-                           {"RESTABLECER CONTROLES", "RESET CONTROLS", "VOLVER A LA POSICION INICIAL",
-                            "BACK TO DEFAULT LAYOUT", false},
-                           {"CONTROLES MAS PEQUENOS", "SMALLER CONTROLS", "TAMANO -10%", "SIZE -10%", false},
-                           {"CONTROLES MAS GRANDES", "BIGGER CONTROLS", "TAMANO +10%", "SIZE +10%", false},
-                           {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
-                           {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_}};
+        const Row all[] = {
+            {"CONTADOR DE FPS", "FPS COUNTER", nullptr, nullptr, !hidden_},
+            {"EDITAR CONTROLES", "EDIT CONTROLS", "PIZCA=TAMANO; 2 DEDOS ARRIBA=TRANSPARENTE",
+             "PINCH=SIZE; 2 FINGERS UP=TRANSPARENT", layout_edit()},
+            {"RESTABLECER CONTROLES", "RESET CONTROLS", "VOLVER A LA POSICION INICIAL",
+             "BACK TO DEFAULT LAYOUT", false},
+            {"CONTROLES MAS PEQUENOS", "SMALLER CONTROLS", "TAMANO -10%", "SIZE -10%", false},
+            {"CONTROLES MAS GRANDES", "BIGGER CONTROLS", "TAMANO +10%", "SIZE +10%", false},
+            {"MAS TRANSPARENTES", "MORE TRANSPARENT", "TODOS -10%", "ALL -10%", false},
+            {"MENOS TRANSPARENTES", "LESS TRANSPARENT", "TODOS +10%", "ALL +10%", false},
+            {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
+            {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_}};
         RowId ids[12];
         const int count = rows(ids);
         int y = kPanelHeader;
@@ -1019,7 +1036,8 @@ private:
                 y += kPanelRow;
                 continue;
             }
-            if (ids[k] == kRowReset || ids[k] == kRowSmaller || ids[k] == kRowBigger) {  // botón, no interruptor
+            if (ids[k] == kRowReset || ids[k] == kRowSmaller || ids[k] == kRowBigger || ids[k] == kRowTransparent ||
+                ids[k] == kRowOpaque) {  // botón, no interruptor
                 const Row& row = all[ids[k]];
                 text(margin, y + 30, 4, es ? row.es : row.en, kText);
                 text(margin, y + 30 + 7 * 4 + 14, 3, es ? row.hint_es : row.hint_en, kDim);

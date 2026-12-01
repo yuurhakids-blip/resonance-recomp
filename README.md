@@ -96,15 +96,18 @@ may stutter while its shaders are translated and compiled; they are cached for t
   only for the panel. Tap the **M** button at the top right (or press Android's Back key) to open the settings panel.
 - **Edit the layout.** *Edit controls* in the settings panel closes the panel and enters the editor. A/B/X/Y and the
   D-pad move as one group (a yellow outline marks each group); the sticks, shoulders, +/- and **M** move individually.
-  Drag with one finger to move, or use two fingers to pinch and resize the selected group. The panel also has *Smaller
-  controls* and *Bigger controls* to resize everything by 10% at a time. The **SAVE** button at the bottom of the editor
+  Drag with one finger to move, or use two fingers to pinch and resize the selected group. Slide both fingers up/down
+  together to change that group's opacity, or use the **A-** / **A+** buttons for 10% steps; the green outline shows the
+  selected group and its current opacity. The panel also has *Smaller controls* / *Bigger controls* for size and *More
+  transparent* / *Less transparent* for all controls, both in 10% steps. The **SAVE** button at the bottom of the editor
   writes the layout to `touch_layout.txt` in the game folder; **RESET** deletes that file and returns to the default
   layout without leaving the editor; **EXIT** closes the editor and returns to the game. Positions are also saved
   automatically when you let go, and the editor redraws from memory while you drag (no SD writes on every movement, so
   moving and pinching stay smooth). The right-edge swipe and the *Edit controls* switch still work as before.
 - **Settings panel.** Swipe in from the right edge of the screen (the system's back gesture, the one that shows an arrow)
-  and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered), *TV mode* and *Change
-  folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
+  and a panel slides out over the game. The FPS counter sits at the top centre; it has a switch (your choice is remembered),
+  *More/Less transparent* for all touch controls, *TV mode* and *Change folder*, which brings the folder screen back the next
+  time you open the app. The same swipe, a tap outside the panel
   or a few seconds without touching it hide it again.
 - **Save report** (settings panel): writes a folder `reports/<date>/` into the game folder with the log, a screenshot of
   the moment you opened the panel, the frame times of the last seconds and basic device information (model, Android
@@ -128,7 +131,7 @@ at start-up.
 | `sin_avisos_version` | Turns the update notices off: no request to GitHub (the same switch as in the settings panel). |
 | `con_barras_sistema` | Keeps Android's navigation and status bars on screen. By default the app hides them while the game runs (swipe in from an edge to bring them up for a moment). Read when the game window gets focus. |
 | `sin_touch` | Disables the on-screen pad. Touch is then used only for the settings panel (and the system back gesture). Read at start-up. |
-| `touch_layout.txt` | Positions and sizes of the on-screen controls, written by the *Edit controls* switch. Delete it to go back to the default layout. |
+| `touch_layout.txt` | Positions, sizes and per-control opacity of the on-screen controls (`touch_layout v3`), written by the *Edit controls* switch. Old `v2` files are still read and become fully opaque. Delete it to go back to the default layout. |
 | `botones_xbox`, `botones_retro` | Force the face buttons to be read by position (`botones_xbox`) or by name (`botones_retro`) if a controller comes out swapped. |
 | `registro` | Verbose log (line by line) plus a watchdog that prints the game's stack if it hangs. Slower: for debugging. |
 
@@ -203,15 +206,18 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   Retro), y cualquier otro mando, por USB o Bluetooth, se lee por posición. Sin mando conectado aparecen unos controles
   táctiles semitransparentes (dos sticks, cruceta, botones, hombros y menú); se esconden en cuanto se conecta un mando y vuelven al
   desconectarlo. Si creas un archivo `sin_touch` en la carpeta del juego, no aparecen. Deslizando un dedo desde el borde
-  derecho de la pantalla sale un panel de ajustes, con el interruptor del contador de FPS, el del modo TV y el de volver
+  derecho de la pantalla sale un panel de ajustes, con el contador de FPS arriba en el centro, *Más/Menos transparentes*
+  (para todos los controles), el interruptor del modo TV y el de volver.
    También se abre tocando el botón **M** arriba a la derecha o con la tecla Atrás de Android.
   a elegir la carpeta. Ese borde queda libre de controles; con el panel abierto, los dedos van al panel, no al juego. Con
   la carpeta ya elegida, la app abre el juego directamente.
 - En el panel está *Editar controles*: al activarlo se cierra el panel. A/B/X/Y y la cruceta se mueven como un solo grupo
    (un marco amarillo marca cada grupo); los sticks, los hombros, +/- y **M** se mueven por separado. Arrastra con un dedo
-   para mover o usa dos dedos sobre el grupo para cambiar su tamaño. Tocar sin arrastrar ya no mueve nada: hace falta un
-   desplazamiento de al menos 12 px. En el mismo panel, *Controles más pequeños* y *Controles más grandes* cambian el
-   tamaño de todos de 10% en 10%. Abajo del editor están **SAVE** (guarda `touch_layout.txt` en la carpeta del juego),
+   para mover o usa dos dedos sobre el grupo para cambiar su tamaño; si mueves los dos juntos arriba/abajo cambias su
+   opacidad. Tocar sin arrastrar ya no mueve nada: hace falta un desplazamiento de al menos 12 px. El grupo elegido se
+   marca en verde con su opacidad; **A-** y **A+** la bajan o suben de 10% en 10%. En el panel, *Controles más pequeños* /
+   *Controles más grandes* cambian el tamaño de todos y *Más/Menos transparentes* cambian la opacidad de todos, también
+   de 10% en 10%. Abajo del editor están **SAVE** (guarda `touch_layout.txt` en la carpeta del juego),
    **RESET** (borra ese archivo y vuelve a la disposición original sin salir del editor) y **EXIT** (cierra el editor y
    vuelve al juego). También se guarda solo al soltar el dedo; mientras arrastras o pellizcas, el presentador usa la
    configuración en memoria, sin escribir en la SD en cada movimiento (así el editor no va a tirones). Deslizar desde el

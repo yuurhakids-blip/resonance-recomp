@@ -26,7 +26,7 @@ namespace {
 using namespace nnsdk::touch;
 
 constexpr int kStaging = 8;  // anillo de staging: el upload cambia poco, pero con LSFG hay varios frames en vuelo
-constexpr int kMaxScissor = 28;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + menú + 2 grupos + SAVE/RESET/EXIT
+constexpr int kMaxScissor = 30;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + menú + 2 grupos + 5 botones del editor
 
 struct Color {
     uint8_t r, g, b, a;
@@ -93,6 +93,10 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
 class Canvas {
 public:
     Canvas(uint8_t* data, int w, int h, bool srgb) : data_(data), w_(w), h_(h), srgb_(srgb) {}
+
+    // Multiplicador de opacidad para el control que se esté dibujando. El marco del editor y la barra de botones
+    // siempre vuelven a 1, para que no se pierdan cuando el control elegido es casi transparente.
+    void set_alpha(float a) { alpha_ = std::clamp(a, 0.0f, 1.0f); }
 
     void circle(float cx, float cy, float r, Color c) {
         if (r <= 0) return;
@@ -236,6 +240,8 @@ private:
 
     void put(int x, int y, Color c, int alpha) {
         if (x < 0 || y < 0 || x >= w_ || y >= h_ || alpha <= 0) return;
+        alpha = static_cast<int>(std::lround(alpha * alpha_));
+        if (alpha <= 0) return;
         if (alpha > 255) alpha = 255;
         int r = c.r, g = c.g, b = c.b;
         if (srgb_) {
@@ -254,6 +260,7 @@ private:
     uint8_t* data_;
     int w_, h_;
     bool srgb_;
+    float alpha_ = 1.0f;
 };
 
 class Overlay {
@@ -282,7 +289,7 @@ public:
             last_edit_ = edit;
         }
         shown_ = true;
-        render(cmd, image, extent, edit);
+        render(cmd, image, extent, edit, *in);
     }
 
     void reset() {
@@ -633,10 +640,12 @@ private:
         for (int attempt = 0; attempt < 8; attempt++) {
             const uint32_t before = in.touch_layout_shared_serial.load(std::memory_order_acquire);
             if (before & 1u) continue;
+            next.global_alpha = in.touch_global_alpha.load(std::memory_order_relaxed);
             for (int i = 0; i < kCount; i++) {
                 next.e[i].x = in.touch_layout_slots[i].x.load(std::memory_order_relaxed);
                 next.e[i].y = in.touch_layout_slots[i].y.load(std::memory_order_relaxed);
                 next.e[i].scale = in.touch_layout_slots[i].scale.load(std::memory_order_relaxed);
+                next.e[i].alpha = in.touch_layout_slots[i].alpha.load(std::memory_order_relaxed);
             }
             const uint32_t after = in.touch_layout_shared_serial.load(std::memory_order_acquire);
             if (before == after) {
@@ -659,6 +668,7 @@ private:
         const auto Y = [&](float v) { return v * sy; };
         const auto R = [&](float v) { return v * s; };
         const int font = std::max(2, static_cast<int>(std::lround(3.0f * s)));
+        const auto opacity = [&](int id) { return control_alpha(config_, id); };
 
         const uint64_t buttons = in.touch_buttons.load(std::memory_order_relaxed);
         const int32_t lx = in.touch_sticks[0].load(std::memory_order_relaxed);
@@ -666,7 +676,8 @@ private:
         const int32_t rx = in.touch_sticks[2].load(std::memory_order_relaxed);
         const int32_t ry = in.touch_sticks[3].load(std::memory_order_relaxed);
 
-        const auto stick = [&](const Circle& c, int32_t vx, int32_t vy) {
+        const auto stick = [&](const Circle& c, int32_t vx, int32_t vy, int id) {
+            cv.set_alpha(opacity(id));
             const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
             const bool active = std::abs(vx) + std::abs(vy) > 4000;
             cv.circle(cx, cy, r + std::max(2.0f, r * 0.10f), kOutline);
@@ -679,13 +690,15 @@ private:
             const float kx = cx + nx * travel, ky = cy + ny * travel;
             cv.circle(kx, ky, kr, active ? kKnobActive : kKnob);
             cv.ring(kx, ky, kr, std::max(2.0f, kr * 0.08f), active ? kKnobEdgeActive : kKnobEdge);
+            cv.set_alpha(1.0f);
         };
-        stick(l.left_stick, lx, ly);
-        stick(l.right_stick, rx, ry);
+        stick(l.left_stick, lx, ly, kLeftStick);
+        stick(l.right_stick, rx, ry, kRightStick);
 
         const int face_ids[4] = {kFaceA, kFaceB, kFaceX, kFaceY};
         const char* face_labels[4] = {"A", "B", "X", "Y"};
         for (int i = 0; i < 4; i++) {
+            cv.set_alpha(opacity(face_ids[i]));
             const Circle& c = l.face[i];
             const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
             const bool pressed = (buttons & npad_bit(face_ids[i])) != 0;
@@ -694,10 +707,12 @@ private:
             cv.ring(cx, cy, r, std::max(2.0f, r * 0.10f), pressed ? kButtonPressedEdge : kFace[i]);
             cv.text_center(cx, cy, font, face_labels[i], pressed ? kTextDark : kText);
         }
+        cv.set_alpha(1.0f);
 
         const int dpad_ids[4] = {kDpadUp, kDpadDown, kDpadLeft, kDpadRight};
         const char* dpad_labels[4] = {"^", "v", "<", ">"};
         for (int i = 0; i < 4; i++) {
+            cv.set_alpha(opacity(dpad_ids[i]));
             const Circle& c = l.dpad[i];
             const float cx = X(c.x), cy = Y(c.y), r = R(c.r);
             const bool pressed = (buttons & npad_bit(dpad_ids[i])) != 0;
@@ -706,13 +721,16 @@ private:
             cv.ring(cx, cy, r, std::max(2.0f, r * 0.10f), pressed ? kButtonPressedEdge : kButtonEdge);
             cv.text_center(cx, cy, font, dpad_labels[i], pressed ? kTextDark : kText);
         }
+        cv.set_alpha(1.0f);
 
         const auto shoulder = [&](const Rect& r, const char* label, int id) {
+            cv.set_alpha(opacity(id));
             const float x = X(r.x), y = Y(r.y), w = X(r.w), h = Y(r.h);
             const bool pressed = (buttons & npad_bit(id)) != 0;
             cv.round_rect_border(x, y, w, h, h * 0.32f, std::max(2.0f, h * 0.075f),
                                  pressed ? kButtonPressedEdge : kButtonEdge, pressed ? kButtonPressed : kButtonFill);
             cv.text_center(x + w * 0.5f, y + h * 0.5f, font, label, kText);
+            cv.set_alpha(1.0f);
         };
         shoulder(l.l, "L", kShoulderL);
         shoulder(l.zl, "ZL", kShoulderZL);
@@ -721,21 +739,35 @@ private:
         shoulder(l.minus, "-", kMinus);
         shoulder(l.plus, "+", kPlus);
 
+        cv.set_alpha(opacity(kMenu));
         const Circle& mc = l.menu;
         const float mx = X(mc.x), my = Y(mc.y), mr = R(mc.r);
         cv.circle(mx, my, mr + std::max(2.0f, mr * 0.10f), kOutline);
         cv.circle(mx, my, mr, kButtonFill);
         cv.ring(mx, my, mr, std::max(2.0f, mr * 0.10f), kButtonEdge);
         cv.text_center(mx, my, font + 1, "M", kText);
+        cv.set_alpha(1.0f);
 
-        // En el editor, un marco amarillo alrededor de A/B/X/Y y de la cruceta: deja claro que se mueven juntos.
+        // En el editor, un marco amarillo alrededor de A/B/X/Y y de la cruceta: deja claro que se mueven juntos. El
+        // grupo elegido para A-/A+ se marca en verde y muestra su opacidad, para que no haya que adivinar qué cambia.
         if (in.touch_layout_edit.load(std::memory_order_acquire)) {
             for (const int group : {kGroupFace, kGroupDpad}) {
                 const Rect r = group_bounds(l, group, 12.0f);
                 cv.round_rect_outline(X(r.x), Y(r.y), X(r.w), Y(r.h), R(14.0f), std::max(2.0f, R(2.5f)), kGroupEdge);
             }
+            const int selected = in.touch_selected_group.load(std::memory_order_relaxed);
+            if (selected != kGroupNone) {
+                const Rect r = group_bounds(l, selected, 16.0f);
+                cv.round_rect_outline(X(r.x), Y(r.y), X(r.w), Y(r.h), R(16.0f), std::max(2.0f, R(3.0f)), kSavedEdge);
+                int ids[4];
+                const int n = group_controls(selected, ids);
+                const float a = n ? control_alpha(config_, ids[0]) : 1.0f;
+                char pct[8];
+                snprintf(pct, sizeof pct, "%d%%", static_cast<int>(std::lround(a * 100.0f)));
+                cv.text(X(r.x), std::max(2.0f, Y(r.y) - 7.0f * font - 2.0f), font, pct, kSavedEdge);
+            }
         }
-        // Barra del editor: guardar y restablecer sin salir del modo edición.
+        // Barra del editor: opacidad del control elegido, guardar, restablecer y salir.
         if (in.touch_layout_edit.load(std::memory_order_acquire)) {
             const EditorButtons eb = editor_buttons(extent.width, extent.height);
             const float border = std::max(2.0f, R(2.5f));
@@ -747,6 +779,8 @@ private:
                 cv.text_center(x + w * 0.5f, y + h * 0.5f, label_scale, label, kText);
             };
             const int32_t save_result = in.touch_layout_save_result.load(std::memory_order_relaxed);
+            button(eb.alpha_less, "A-", kGroupEdge);
+            button(eb.alpha_more, "A+", kSavedEdge);
             button(eb.save, save_result > 0 ? "SAVED" : save_result < 0 ? "ERROR" : "SAVE",
                    save_result > 0 ? kSavedEdge : save_result < 0 ? kResetEdge : kButtonEdge);
             button(eb.reset, "RESET", kResetEdge);
@@ -774,7 +808,7 @@ private:
         overlay_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
 
-    void render(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool edit) {
+    void render(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool edit, const NnsdkInput& in) {
         Framebuffer* fb = nullptr;
         for (Framebuffer& f : framebuffers_)
             if (f.image == image) {
@@ -821,10 +855,18 @@ private:
         add(kMinus);
         add(kPlus);
         add(kMenu);
-        if (edit) {  // los marcos de grupo y la barra SAVE/RESET también necesitan su scissor
+        if (edit) {  // los marcos de grupo y la barra del editor también necesitan su scissor
             add_rect(group_bounds(l, kGroupFace, 16.0f));
             add_rect(group_bounds(l, kGroupDpad, 16.0f));
+            const int selected = in.touch_selected_group.load(std::memory_order_acquire);
+            if (selected != kGroupNone) {
+                const Rect r = group_bounds(l, selected, 20.0f);
+                add_rect(r);
+                add_rect({r.x, std::max(0.0f, r.y - 52.0f), r.w, 52.0f});  // el texto con el % de opacidad
+            }
             const EditorButtons eb = editor_buttons(static_cast<float>(extent.width), static_cast<float>(extent.height));
+            add_rect(eb.alpha_less);
+            add_rect(eb.alpha_more);
             add_rect(eb.save);
             add_rect(eb.reset);
             add_rect(eb.exit);

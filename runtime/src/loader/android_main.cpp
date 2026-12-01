@@ -267,9 +267,14 @@ struct LayoutEditor {
     float px = 0, py = 0, qx = 0, qy = 0;  // posiciones actuales (para la pinza)
     float dx = 0, dy = 0;  // desplazamiento entre el dedo y el centro del grupo
     float pinch_last = 0;
+    float alpha_y_last = 0;  // altura media de los dos dedos: arriba/abajo cambia la opacidad del grupo
     bool moved = false;
 };
 LayoutEditor g_layout_editor;
+// El último control (o grupo) tocado sigue elegido mientras el editor está abierto: los botones A-/A+ saben así a qué
+// control afectan, aunque ya se haya levantado el dedo.
+int g_selected_group = nnsdk::touch::kGroupNone;
+int g_selected_control = nnsdk::touch::kNone;
 
 int64_t now_ns() {
     timespec ts;
@@ -447,11 +452,13 @@ void publish_touch_layout() {
     g_input.touch_layout_save_result.store(0, std::memory_order_release);  // cualquier cambio oculta SAVED/ERROR
     auto& serial = g_input.touch_layout_shared_serial;
     serial.fetch_add(1, std::memory_order_release);  // impar: escribiendo
+    g_input.touch_global_alpha.store(g_touch_layout_cfg.global_alpha, std::memory_order_relaxed);
     for (int i = 0; i < nnsdk::touch::kCount; i++) {
         const nnsdk::touch::LayoutEntry& e = g_touch_layout_cfg.e[i];
         g_input.touch_layout_slots[i].x.store(e.x, std::memory_order_relaxed);
         g_input.touch_layout_slots[i].y.store(e.y, std::memory_order_relaxed);
         g_input.touch_layout_slots[i].scale.store(e.scale, std::memory_order_relaxed);
+        g_input.touch_layout_slots[i].alpha.store(e.alpha, std::memory_order_relaxed);
     }
     serial.fetch_add(1, std::memory_order_release);  // par: estable
     g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
@@ -459,10 +466,19 @@ void publish_touch_layout() {
 
 void reset_layout_editor() { g_layout_editor = LayoutEditor{}; }
 
+void clear_layout_selection() {
+    g_selected_group = nnsdk::touch::kGroupNone;
+    g_selected_control = nnsdk::touch::kNone;
+    g_input.touch_selected_group.store(g_selected_group, std::memory_order_release);
+    g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);
+}
+
 void reset_touch_layout_now() {
     reset_layout_editor();
+    clear_layout_selection();
     g_touch_layout_cfg = nnsdk::touch::LayoutConfig{};
     g_input.touch_size_delta.store(0, std::memory_order_release);
+    g_input.touch_alpha_delta.store(0, std::memory_order_release);
     unlink(nnsdk::touch::layout_config_path().c_str());
     unlink((nnsdk::touch::layout_config_path() + ".tmp").c_str());
     publish_touch_layout();
@@ -479,6 +495,7 @@ void finish_layout_editor() {
 // Cerrar el editor sin abrir el panel: guarda si quedó algún movimiento pendiente y devuelve los controles al juego.
 void exit_touch_layout_editor() {
     finish_layout_editor();
+    clear_layout_selection();
     g_input.touch_layout_edit.store(0, std::memory_order_release);
     g_input.touch_layout_save_result.store(0, std::memory_order_release);
     g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);
@@ -495,6 +512,23 @@ void apply_touch_size(int steps) {
     save_touch_layout();
 }
 
+// +1 = 10 % más transparente, -1 = 10 % más opaco. Se aplica a todos los controles (panel) o al grupo elegido (editor).
+void apply_touch_alpha(int steps) {
+    if (!steps) return;
+    g_touch_layout_cfg.global_alpha = nnsdk::touch::clip_alpha(
+        g_touch_layout_cfg.global_alpha * std::pow(0.9f, static_cast<float>(steps)));
+    publish_touch_layout();
+    save_touch_layout();
+}
+
+void apply_selected_group_alpha(int steps) {
+    if (!steps || g_selected_group == nnsdk::touch::kGroupNone) return;
+    const float factor = std::pow(0.9f, static_cast<float>(steps));
+    nnsdk::touch::alpha_group(g_touch_layout_cfg, g_selected_group, factor);
+    publish_touch_layout();
+    save_touch_layout();
+}
+
 float editor_pinch() {
     const auto& e = g_layout_editor;
     return std::sqrt((e.px - e.qx) * (e.px - e.qx) + (e.py - e.qy) * (e.py - e.qy));
@@ -504,6 +538,14 @@ void layout_edit_down(android_app* app, int32_t id, float x, float y) {
     auto& e = g_layout_editor;
     if (e.pointer < 0) {
         const nnsdk::touch::EditorButtons buttons = nnsdk::touch::editor_buttons(window_w(app), window_h(app));
+        if (nnsdk::touch::in_rect(buttons.alpha_less, x, y)) {
+            apply_selected_group_alpha(1);
+            return;
+        }
+        if (nnsdk::touch::in_rect(buttons.alpha_more, x, y)) {
+            apply_selected_group_alpha(-1);
+            return;
+        }
         if (nnsdk::touch::in_rect(buttons.save, x, y)) {
             save_touch_layout();
             return;
@@ -523,6 +565,10 @@ void layout_edit_down(android_app* app, int32_t id, float x, float y) {
         nnsdk::touch::group_center(touch_layout(app), group, cx, cy);
         e.control = c;
         e.group = group;
+        g_selected_control = c;
+        g_selected_group = group;
+        g_input.touch_selected_group.store(group, std::memory_order_release);
+        g_input.touch_controls_serial.fetch_add(1, std::memory_order_release);  // resalta el grupo elegido
         e.pointer = id;
         e.sx = e.px = x;
         e.sy = e.py = y;
@@ -535,6 +581,7 @@ void layout_edit_down(android_app* app, int32_t id, float x, float y) {
         e.qx = x;
         e.qy = y;
         e.pinch_last = std::max(20.0f, editor_pinch());
+        e.alpha_y_last = (e.py + e.qy) * 0.5f;
     }
 }
 
@@ -544,6 +591,8 @@ void layout_edit_move(android_app* app, int32_t id, float x, float y) {
     const float w = window_w(app), h = window_h(app);
     if (id == e.pointer) {
         e.px = x, e.py = y;
+        // Con dos dedos, la altura media es la que manda en la opacidad: mover el primero no debe cambiarla.
+        if (e.second >= 0) e.alpha_y_last = (e.py + e.qy) * 0.5f;
         // Umbral de 12 px: al posar el dedo (o al dudar) no se mueve nada, solo al arrastrar de verdad.
         if (!e.moved && std::sqrt((x - e.sx) * (x - e.sx) + (y - e.sy) * (y - e.sy)) < 12.0f) return;
         e.moved = true;
@@ -555,6 +604,15 @@ void layout_edit_move(android_app* app, int32_t id, float x, float y) {
             e.moved = true;
             nnsdk::touch::scale_group(g_touch_layout_cfg, touch_layout(app), e.group, pinch / e.pinch_last, w, h);
             e.pinch_last = pinch;
+        }
+        // Los dos dedos juntos arriba/abajo cambian la opacidad del grupo; una pinza simétrica no la toca.
+        const float avg_y = (e.py + e.qy) * 0.5f;
+        const float dy = avg_y - e.alpha_y_last;
+        if (std::abs(dy) >= 1.5f) {
+            e.moved = true;
+            const float factor = std::clamp(1.0f + dy / 300.0f, 0.75f, 1.25f);
+            nnsdk::touch::alpha_group(g_touch_layout_cfg, e.group, factor);
+            e.alpha_y_last = avg_y;
         }
     } else {
         return;
@@ -1280,8 +1338,16 @@ void on_cmd(android_app* app, int32_t cmd) {
             layout_reset_seen = r;
             reset_touch_layout_now();
         }
+        static uint32_t edit_seen = 0;
+        if (const uint32_t edit = g_input.touch_layout_edit.load(std::memory_order_acquire); edit != edit_seen) {
+            if (!edit) finish_layout_editor();  // el panel puede cerrar el editor sin pasar por el botón EXIT
+            clear_layout_selection();          // sesión nueva: ningún control queda marcado como elegido
+            edit_seen = edit;
+        }
         if (const int32_t steps = g_input.touch_size_delta.exchange(0, std::memory_order_acq_rel); steps != 0)
             apply_touch_size(steps);
+        if (const int32_t steps = g_input.touch_alpha_delta.exchange(0, std::memory_order_acq_rel); steps != 0)
+            apply_touch_alpha(steps);
         // 500 ms, no -1: además de los eventos de Android hay que mirar de vez en cuando si llegó o se fue un mando.
         if (ALooper_pollOnce(500, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
             source->process(app, source);
