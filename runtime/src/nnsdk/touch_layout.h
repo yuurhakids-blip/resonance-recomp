@@ -302,7 +302,10 @@ inline bool load_layout_config(const char* path, LayoutConfig& cfg) {
 }
 
 inline bool save_layout_config(const char* path, const LayoutConfig& cfg) {
-    FILE* f = fopen(path, "we");
+    // Escribir a un temporal y renombrar: si la app muere a mitad, el archivo anterior sigue entero. Antes se escribía
+    // directo sobre touch_layout.txt y un cierre forzado podía dejarlo truncado (el editor parecía no guardar).
+    const std::string tmp = std::string(path) + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "we");
     if (!f) return false;
     fprintf(f, "# touch_layout v2\n");
     fprintf(f, "# Controles tactiles: id x y escala (x e y normalizados, 0..1; -1 = sitio de fabrica).\n");
@@ -310,7 +313,15 @@ inline bool save_layout_config(const char* path, const LayoutConfig& cfg) {
         const LayoutEntry& e = cfg.e[i];
         fprintf(f, "%2d %.6f %.6f %.4f  # %s\n", i, e.x, e.y, clip_scale(e.scale), control_name(i));
     }
-    fclose(f);
+    const bool ok = fflush(f) == 0;
+    if (fclose(f) != 0 || !ok) {
+        remove(tmp.c_str());
+        return false;
+    }
+    if (rename(tmp.c_str(), path) != 0) {
+        remove(tmp.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -323,6 +334,117 @@ inline void set_control_center(LayoutConfig& cfg, int id, float nx, float ny, fl
 inline void scale_control(LayoutConfig& cfg, int id, float factor) {
     if (id < 0 || id >= kCount) return;
     cfg.e[id].scale = clip_scale(cfg.e[id].scale * factor);
+}
+
+// Grupos del editor: la cruceta y A/B/X/Y se mueven y escalan como un solo bloque; el resto va por separado.
+// Así no hay que colocar cuatro botones a mano cada vez que se quiere llevar el grupo a otro sitio.
+enum EditGroup : int {
+    kGroupNone = -1,
+    kGroupLeftStick = 0,
+    kGroupRightStick,
+    kGroupFace,
+    kGroupDpad,
+    kGroupShoulderL,
+    kGroupShoulderZL,
+    kGroupShoulderR,
+    kGroupShoulderZR,
+    kGroupMinus,
+    kGroupPlus,
+    kGroupMenu,
+    kGroupCount
+};
+
+inline int editor_group(int control) {
+    if (control >= kFaceA && control <= kFaceY) return kGroupFace;
+    if (control >= kDpadUp && control <= kDpadRight) return kGroupDpad;
+    switch (control) {
+        case kLeftStick: return kGroupLeftStick;
+        case kRightStick: return kGroupRightStick;
+        case kShoulderL: return kGroupShoulderL;
+        case kShoulderZL: return kGroupShoulderZL;
+        case kShoulderR: return kGroupShoulderR;
+        case kShoulderZR: return kGroupShoulderZR;
+        case kMinus: return kGroupMinus;
+        case kPlus: return kGroupPlus;
+        case kMenu: return kGroupMenu;
+        default: return kGroupNone;
+    }
+}
+
+inline int group_controls(int group, int* out) {
+    switch (group) {
+        case kGroupFace:
+            for (int i = 0; i < 4; i++) out[i] = kFaceA + i;
+            return 4;
+        case kGroupDpad:
+            for (int i = 0; i < 4; i++) out[i] = kDpadUp + i;
+            return 4;
+        case kGroupLeftStick: out[0] = kLeftStick; return 1;
+        case kGroupRightStick: out[0] = kRightStick; return 1;
+        case kGroupShoulderL: out[0] = kShoulderL; return 1;
+        case kGroupShoulderZL: out[0] = kShoulderZL; return 1;
+        case kGroupShoulderR: out[0] = kShoulderR; return 1;
+        case kGroupShoulderZR: out[0] = kShoulderZR; return 1;
+        case kGroupMinus: out[0] = kMinus; return 1;
+        case kGroupPlus: out[0] = kPlus; return 1;
+        case kGroupMenu: out[0] = kMenu; return 1;
+        default: return 0;
+    }
+}
+
+inline void group_center(const Layout& l, int group, float& x, float& y) {
+    int ids[4];
+    const int n = group_controls(group, ids);
+    float sx = 0, sy = 0;
+    for (int i = 0; i < n; i++) {
+        float cx = 0, cy = 0;
+        control_center(l, ids[i], cx, cy);
+        sx += cx, sy += cy;
+    }
+    x = n ? sx / n : 0;
+    y = n ? sy / n : 0;
+}
+
+inline Rect group_bounds(const Layout& l, int group, float margin = 8.0f) {
+    int ids[4];
+    const int n = group_controls(group, ids);
+    if (n == 0) return {};
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < n; i++) {
+        const Rect r = bounds(l, ids[i], margin);
+        x0 = std::min(x0, r.x), y0 = std::min(y0, r.y);
+        x1 = std::max(x1, r.x + r.w), y1 = std::max(y1, r.y + r.h);
+    }
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+// Mueve el grupo entero: el centro del grupo va al dedo y cada control conserva su sitio relativo.
+inline void move_group(LayoutConfig& cfg, const Layout& l, int group, float nx, float ny, float w, float h) {
+    int ids[4];
+    const int n = group_controls(group, ids);
+    float cx = 0, cy = 0;
+    group_center(l, group, cx, cy);
+    const float dx = nx - cx, dy = ny - cy;
+    for (int i = 0; i < n; i++) {
+        float ix = 0, iy = 0;
+        control_center(l, ids[i], ix, iy);
+        set_control_center(cfg, ids[i], ix + dx, iy + dy, w, h);
+    }
+}
+
+// Escala el grupo entero alrededor de su centro (también la separación entre sus botones).
+inline void scale_group(LayoutConfig& cfg, const Layout& l, int group, float factor, float w, float h) {
+    if (!(factor > 0.0f) || !std::isfinite(factor)) return;
+    int ids[4];
+    const int n = group_controls(group, ids);
+    float cx = 0, cy = 0;
+    group_center(l, group, cx, cy);
+    for (int i = 0; i < n; i++) {
+        float ix = 0, iy = 0;
+        control_center(l, ids[i], ix, iy);
+        set_control_center(cfg, ids[i], cx + (ix - cx) * factor, cy + (iy - cy) * factor, w, h);
+        cfg.e[ids[i]].scale = clip_scale(cfg.e[ids[i]].scale * factor);
+    }
 }
 
 // Para el editor: control más cercano al dedo, con un margen generoso (los pulgares no son precisos).

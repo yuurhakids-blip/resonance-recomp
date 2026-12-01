@@ -462,12 +462,16 @@ private:
     // Las filas del panel, en orden: el contador de FPS siempre; el modo TV si el port lo tiene; cambiar de carpeta si
     // la app tiene pantalla de inicio; y en las APKs publicadas, guardar reporte, los avisos de versión y, si hay una
     // versión nueva, descargarla.
-    enum RowId { kRowFps, kRowLayout, kRowReset, kRowTv, kRowFolder, kRowReport, kRowUpdates, kRowDownload };
+    enum RowId { kRowFps, kRowLayout, kRowReset, kRowSmaller, kRowBigger, kRowTv, kRowFolder, kRowReport, kRowUpdates, kRowDownload };
     int rows(RowId* out) const {
         int n = 0;
         out[n++] = kRowFps;
-        if (has_touch_controls()) out[n++] = kRowLayout;
-        if (has_touch_controls()) out[n++] = kRowReset;
+        if (has_touch_controls()) {
+            out[n++] = kRowLayout;
+            out[n++] = kRowReset;
+            out[n++] = kRowSmaller;
+            out[n++] = kRowBigger;
+        }
         if (has_tv()) out[n++] = kRowTv;
         if (has_setup()) out[n++] = kRowFolder;
         if (published_app()) {
@@ -542,11 +546,13 @@ private:
                     } else {
                         touched_at_ = now;
                         const int row = t.y >= kPanelHeader ? (t.y - kPanelHeader) / kPanelRow : -1;
-                        RowId ids[8];
+                        RowId ids[12];
                         if (row >= 0 && row < rows(ids)) {
                             if (ids[row] == kRowFps) set_hidden(!hidden_);
                             else if (ids[row] == kRowLayout) set_layout_edit(!layout_edit());
                             else if (ids[row] == kRowReset) reset_touch_layout();
+                            else if (ids[row] == kRowSmaller) size_step(-1);
+                            else if (ids[row] == kRowBigger) size_step(1);
                             else if (ids[row] == kRowTv) set_tv(!tv_);
                             else if (ids[row] == kRowFolder) set_choose_folder(!choose_folder_);
                             else if (ids[row] == kRowReport) start_report();
@@ -581,6 +587,11 @@ private:
         panel_dirty_ = true;
         set_panel(false, 0);
         NVN_LOG("hud: disposición táctil restablecida\n");
+    }
+    void size_step(int delta) {
+        if (NnsdkInput* in = nnsdk::host().input) in->touch_size_delta.fetch_add(delta, std::memory_order_release);
+        panel_dirty_ = true;
+        NVN_LOG("hud: tamaño de controles %s\n", delta < 0 ? "menos" : "más");
     }
     void set_hidden(bool hidden) {
         hidden_ = hidden;
@@ -977,13 +988,15 @@ private:
             bool on;
         };
         const Row all[] = {{"CONTADOR DE FPS", "FPS COUNTER", nullptr, nullptr, !hidden_},
-                           {"EDITAR CONTROLES", "EDIT CONTROLS", "ARRASTRA PARA MOVER, PIZCA PARA ESCALAR",
-                            "DRAG TO MOVE, PINCH TO RESIZE", layout_edit()},
+                           {"EDITAR CONTROLES", "EDIT CONTROLS", "A/B/X/Y Y CRUCETA VAN JUNTOS; PIZCA = TAMANO",
+                            "A/B/X/Y AND D-PAD MOVE TOGETHER; PINCH = SIZE", layout_edit()},
                            {"RESTABLECER CONTROLES", "RESET CONTROLS", "VOLVER A LA POSICION INICIAL",
                             "BACK TO DEFAULT LAYOUT", false},
+                           {"CONTROLES MAS PEQUENOS", "SMALLER CONTROLS", "TAMANO -10%", "SIZE -10%", false},
+                           {"CONTROLES MAS GRANDES", "BIGGER CONTROLS", "TAMANO +10%", "SIZE +10%", false},
                            {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
                            {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_}};
-        RowId ids[8];
+        RowId ids[12];
         const int count = rows(ids);
         int y = kPanelHeader;
         for (int k = 0; k < count; k++) {
@@ -1003,8 +1016,8 @@ private:
                 y += kPanelRow;
                 continue;
             }
-            if (ids[k] == kRowReset) {  // botón, no interruptor
-                const Row& row = all[kRowReset];
+            if (ids[k] == kRowReset || ids[k] == kRowSmaller || ids[k] == kRowBigger) {  // botón, no interruptor
+                const Row& row = all[ids[k]];
                 text(margin, y + 30, 4, es ? row.es : row.en, kText);
                 text(margin, y + 30 + 7 * 4 + 14, 3, es ? row.hint_es : row.hint_en, kDim);
                 for (int r = 0; r < 25; r++) rect(w - margin - 12, y + kPanelRow / 2 - 12 + r, 12 - std::abs(r - 12), 1, kDim);

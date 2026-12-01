@@ -55,6 +55,8 @@ struct NnsdkInput {
     // El panel "Restablecer controles" sube este contador; el loader borra touch_layout.txt y vuelve a la disposición
     // de fábrica sin hace falta reiniciar la app.
     std::atomic<uint32_t> touch_layout_reset{0};
+    // Botones de tamaño del panel: +1 agranda todos los controles un 10 %, -1 los encoge. El loader consume la suma.
+    std::atomic<int32_t> touch_size_delta{0};
     // Tamaño real del swapchain, publicado por el presentador. El loader hit-testea con estas medidas, no con las de
     // ANativeWindow: en algunos móviles (POCO X3 Pro) difieren y los controles salían desplazados.
     std::atomic<uint32_t> touch_view_width{0}, touch_view_height{0};

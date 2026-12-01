@@ -261,11 +261,12 @@ int64_t g_last_gamepad_check_ns = 0;
 nnsdk::touch::LayoutConfig g_touch_layout_cfg;
 struct LayoutEditor {
     int control = nnsdk::touch::kNone;
+    int group = nnsdk::touch::kGroupNone;
     int32_t pointer = -1, second = -1;
     float sx = 0, sy = 0;  // donde se posó el dedo: hasta que se mueva de verdad, no se toca el control
     float px = 0, py = 0, qx = 0, qy = 0;  // posiciones actuales (para la pinza)
-    float dx = 0, dy = 0;  // desplazamiento entre el dedo y el centro del control
-    float pinch0 = 0, scale0 = 1;
+    float dx = 0, dy = 0;  // desplazamiento entre el dedo y el centro del grupo
+    float pinch_last = 0;
     bool moved = false;
 };
 LayoutEditor g_layout_editor;
@@ -438,6 +439,20 @@ void save_touch_layout() {
 
 void reset_layout_editor() { g_layout_editor = LayoutEditor{}; }
 
+// Al salir del editor (soltar el último dedo, cancelar o apagar el interruptor) se guarda lo que se haya movido.
+void finish_layout_editor() {
+    if (g_layout_editor.moved) save_touch_layout();
+    reset_layout_editor();
+}
+
+void apply_touch_size(int steps) {
+    if (!steps) return;
+    const float factor = std::pow(1.1f, static_cast<float>(steps));
+    for (int i = 0; i < nnsdk::touch::kCount; i++)
+        g_touch_layout_cfg.e[i].scale = nnsdk::touch::clip_scale(g_touch_layout_cfg.e[i].scale * factor);
+    save_touch_layout();
+}
+
 float editor_pinch() {
     const auto& e = g_layout_editor;
     return std::sqrt((e.px - e.qx) * (e.px - e.qx) + (e.py - e.qy) * (e.py - e.qy));
@@ -445,44 +460,46 @@ float editor_pinch() {
 
 void layout_edit_down(android_app* app, int32_t id, float x, float y) {
     auto& e = g_layout_editor;
-    const int c = nnsdk::touch::nearest_control(touch_layout(app), x, y, std::max(140.0f, window_h(app) * 0.10f));
-    if (c < 0) return;
     if (e.pointer < 0) {
+        const int c = nnsdk::touch::nearest_control(touch_layout(app), x, y, std::max(140.0f, window_h(app) * 0.10f));
+        if (c < 0) return;
+        const int group = nnsdk::touch::editor_group(c);
         float cx = 0, cy = 0;
-        nnsdk::touch::control_center(touch_layout(app), c, cx, cy);
+        nnsdk::touch::group_center(touch_layout(app), group, cx, cy);
         e.control = c;
+        e.group = group;
         e.pointer = id;
         e.sx = e.px = x;
         e.sy = e.py = y;
-        e.dx = cx - x;  // conservar el desplazamiento: un toque no debe hacer saltar el control al dedo
+        e.dx = cx - x;  // conservar el desplazamiento: un toque no debe hacer saltar el grupo al dedo
         e.dy = cy - y;
         e.moved = false;
-        e.pinch0 = 0;
+        e.pinch_last = 0;
     } else if (e.second < 0 && id != e.pointer) {
         e.second = id;
         e.qx = x;
         e.qy = y;
-        e.pinch0 = std::max(20.0f, editor_pinch());
-        e.scale0 = g_touch_layout_cfg.e[e.control].scale;
+        e.pinch_last = std::max(20.0f, editor_pinch());
     }
 }
 
 void layout_edit_move(android_app* app, int32_t id, float x, float y) {
     auto& e = g_layout_editor;
-    if (e.control < 0) return;
+    if (e.group == nnsdk::touch::kGroupNone) return;
+    const float w = window_w(app), h = window_h(app);
     if (id == e.pointer) {
         e.px = x, e.py = y;
         // Umbral de 12 px: al posar el dedo (o al dudar) no se mueve nada, solo al arrastrar de verdad.
         if (!e.moved && std::sqrt((x - e.sx) * (x - e.sx) + (y - e.sy) * (y - e.sy)) < 12.0f) return;
         e.moved = true;
-        nnsdk::touch::set_control_center(g_touch_layout_cfg, e.control, x + e.dx, y + e.dy,
-                                         window_w(app), window_h(app));
+        nnsdk::touch::move_group(g_touch_layout_cfg, touch_layout(app), e.group, x + e.dx, y + e.dy, w, h);
     } else if (id == e.second) {
         e.qx = x, e.qy = y;
-        if (e.pinch0 > 0.0f) {
+        const float pinch = editor_pinch();
+        if (e.pinch_last > 0.0f && pinch > 0.0f) {
             e.moved = true;
-            g_touch_layout_cfg.e[e.control].scale =
-                nnsdk::touch::clip_scale(e.scale0 * editor_pinch() / e.pinch0);
+            nnsdk::touch::scale_group(g_touch_layout_cfg, touch_layout(app), e.group, pinch / e.pinch_last, w, h);
+            e.pinch_last = pinch;
         }
     } else {
         return;
@@ -491,8 +508,8 @@ void layout_edit_move(android_app* app, int32_t id, float x, float y) {
 }
 
 void layout_edit_up(int32_t id) {
-    auto& e = g_layout_editor;
-    if (id == e.pointer || id == e.second) reset_layout_editor();
+    const auto& e = g_layout_editor;
+    if (id == e.pointer || id == e.second) finish_layout_editor();  // por si el último MOVE no llegó
 }
 
 TouchPointer* find_pointer(int32_t id) {
@@ -1026,7 +1043,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                                      AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
         const bool panel = g_input.hud_panel_open.load(std::memory_order_acquire) != 0;
         const bool editing = g_input.touch_layout_edit.load(std::memory_order_acquire) != 0;
-        if (!editing && (g_layout_editor.pointer >= 0 || g_layout_editor.second >= 0)) reset_layout_editor();
+        if (!editing && (g_layout_editor.pointer >= 0 || g_layout_editor.second >= 0)) finish_layout_editor();
         if (panel && virtual_active()) clear_virtual(true);
 
         if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
@@ -1112,7 +1129,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                 }
                 *p = {};
             }
-            if (editing && !panel) layout_edit_up(id);
+            if (editing) layout_edit_up(id);
             if (id == g_edge_pointer_id) {
                 g_edge_touch_ns = 0;
                 g_edge_pointer_id = -1;
@@ -1121,7 +1138,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         }
 
         if (action == AMOTION_EVENT_ACTION_CANCEL) {
-            if (editing) reset_layout_editor();
+            if (editing) finish_layout_editor();
             if (TouchPointer* p = hud_pointer()) {
                 float x = 0, y = 0;
                 view_xy(app, AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0), x, y);
@@ -1208,11 +1225,15 @@ void on_cmd(android_app* app, int32_t cmd) {
             layout_reset_seen = r;
             reset_layout_editor();
             g_touch_layout_cfg = nnsdk::touch::LayoutConfig{};
+            g_input.touch_size_delta.store(0, std::memory_order_release);
             unlink(nnsdk::touch::layout_config_path().c_str());
+            unlink((nnsdk::touch::layout_config_path() + ".tmp").c_str());
             g_input.touch_layout_serial.fetch_add(1, std::memory_order_release);
             printf("[entrada] disposición táctil restablecida\n");
             fflush(stdout);
         }
+        if (const int32_t steps = g_input.touch_size_delta.exchange(0, std::memory_order_acq_rel); steps != 0)
+            apply_touch_size(steps);
         // 500 ms, no -1: además de los eventos de Android hay que mirar de vez en cuando si llegó o se fue un mando.
         if (ALooper_pollOnce(500, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
             source->process(app, source);

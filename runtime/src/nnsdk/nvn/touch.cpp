@@ -26,7 +26,7 @@ namespace {
 using namespace nnsdk::touch;
 
 constexpr int kStaging = 8;  // anillo de staging: el upload cambia poco, pero con LSFG hay varios frames en vuelo
-constexpr int kMaxScissor = 21;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + botón del panel
+constexpr int kMaxScissor = 23;  // 2 sticks + 4 botones + 4 cruceta + 6 hombros/menu + botón del panel + 2 grupos del editor
 
 struct Color {
     uint8_t r, g, b, a;
@@ -48,6 +48,7 @@ constexpr Color kButtonEdge{245, 248, 255, 245};
 constexpr Color kButtonPressedEdge{255, 255, 255, 255};
 constexpr Color kText{255, 255, 255, 255};
 constexpr Color kTextDark{10, 12, 18, 255};
+constexpr Color kGroupEdge{255, 220, 90, 220};  // marco del editor: A/B/X/Y y la cruceta van juntos
 constexpr Color kFace[4] = {
     {232, 74, 74, 235},   // A
     {246, 206, 74, 235},  // B
@@ -151,6 +152,40 @@ public:
             round_rect(x + b, y + b, w - b * 2, h - b * 2, std::max(0.0f, radius - b), fill);
     }
 
+    // Solo el contorno (sin relleno): el marco de los grupos del editor no debe tapar los botones.
+    void round_rect_outline(float x, float y, float w, float h, float radius, float border, Color c) {
+        if (w <= 0 || h <= 0) return;
+        radius = std::clamp(radius, 0.0f, std::min(w, h) * 0.5f);
+        const float b = std::max(1.5f, border);
+        const float ix = x + b, iy = y + b, iw = w - b * 2, ih = h - b * 2;
+        const float ir = std::max(0.0f, radius - b);
+        const float ocx = x + w * 0.5f, ocy = y + h * 0.5f;
+        const float ohx = w * 0.5f - radius, ohy = h * 0.5f - radius;
+        const float icx = ix + iw * 0.5f, icy = iy + ih * 0.5f;
+        const float ihx = iw * 0.5f - ir, ihy = ih * 0.5f - ir;
+        const int x0 = std::max(0, static_cast<int>(std::floor(x - 1)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(y - 1)));
+        const int x1 = std::min(w_ - 1, static_cast<int>(std::ceil(x + w + 1)));
+        const int y1 = std::min(h_ - 1, static_cast<int>(std::ceil(y + h + 1)));
+        for (int yy = y0; yy <= y1; yy++) {
+            for (int xx = x0; xx <= x1; xx++) {
+                const float px = xx + 0.5f, py = yy + 0.5f;
+                const float odx = std::max(std::abs(px - ocx) - ohx, 0.0f);
+                const float ody = std::max(std::abs(py - ocy) - ohy, 0.0f);
+                const float outer = std::clamp(0.5f - (std::sqrt(odx * odx + ody * ody) - radius), 0.0f, 1.0f);
+                if (outer <= 0) continue;
+                float inner = 0;
+                if (iw > 0 && ih > 0) {
+                    const float idx = std::max(std::abs(px - icx) - ihx, 0.0f);
+                    const float idy = std::max(std::abs(py - icy) - ihy, 0.0f);
+                    inner = std::clamp(0.5f - (std::sqrt(idx * idx + idy * idy) - ir), 0.0f, 1.0f);
+                }
+                const float cov = std::max(0.0f, outer - inner);
+                if (cov > 0) put(xx, yy, c, static_cast<int>(std::lround(c.a * cov)));
+            }
+        }
+    }
+
     void text(float x, float y, int scale, const char* s, Color c) {
         if (scale < 1) scale = 1;
         for (; s && *s; s++, x += 6.0f * scale) {
@@ -226,6 +261,7 @@ public:
         if (!in || !supported_format(format)) return;
         const bool visible = in->touch_controls_visible.load(std::memory_order_acquire) != 0;
         const bool panel = in->hud_panel_open.load(std::memory_order_acquire) != 0;
+        const bool edit = in->touch_layout_edit.load(std::memory_order_acquire) != 0;
         if (!visible || panel) {
             shown_ = false;
             return;
@@ -234,15 +270,16 @@ public:
 
         const uint32_t serial = in->touch_controls_serial.load(std::memory_order_acquire);
         const uint32_t layout_serial = in->touch_layout_serial.load(std::memory_order_acquire);
-        if (!drawn_ || !shown_ || serial != last_serial_ || layout_serial != last_layout_serial_) {
+        if (!drawn_ || !shown_ || serial != last_serial_ || layout_serial != last_layout_serial_ || edit != last_edit_) {
             draw_cpu(*in, extent);
             upload(cmd);
             drawn_ = true;
             last_serial_ = serial;
             last_layout_serial_ = layout_serial;
+            last_edit_ = edit;
         }
         shown_ = true;
-        render(cmd, image, extent);
+        render(cmd, image, extent, edit);
     }
 
     void reset() {
@@ -263,6 +300,7 @@ public:
         last_serial_ = 0;
         last_layout_serial_ = 0;
         loaded_layout_serial_ = 0;
+        last_edit_ = false;
         overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
@@ -670,6 +708,14 @@ private:
         cv.circle(mx, my, mr, kButtonFill);
         cv.ring(mx, my, mr, std::max(2.0f, mr * 0.10f), kButtonEdge);
         cv.text_center(mx, my, font + 1, "M", kText);
+
+        // En el editor, un marco amarillo alrededor de A/B/X/Y y de la cruceta: deja claro que se mueven juntos.
+        if (in.touch_layout_edit.load(std::memory_order_acquire)) {
+            for (const int group : {kGroupFace, kGroupDpad}) {
+                const Rect r = group_bounds(l, group, 12.0f);
+                cv.round_rect_outline(X(r.x), Y(r.y), X(r.w), Y(r.h), R(14.0f), std::max(2.0f, R(2.5f)), kGroupEdge);
+            }
+        }
     }
 
     void upload(VkCommandBuffer cmd) {
@@ -692,7 +738,7 @@ private:
         overlay_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
 
-    void render(VkCommandBuffer cmd, VkImage image, VkExtent2D extent) {
+    void render(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool edit) {
         Framebuffer* fb = nullptr;
         for (Framebuffer& f : framebuffers_)
             if (f.image == image) {
@@ -718,9 +764,8 @@ private:
         const Layout l = make_layout(static_cast<float>(extent.width), static_cast<float>(extent.height), &config_);
         VkRect2D scissors[kMaxScissor];
         int count = 0;
-        const auto add = [&](int control) {
+        const auto add_rect = [&](Rect r) {
             if (count >= kMaxScissor) return;
-            const Rect r = bounds(l, control);
             const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor(r.x)));
             const int32_t y0 = std::max(0, static_cast<int32_t>(std::floor(r.y)));
             const int32_t x1 = std::min(static_cast<int32_t>(extent.width), static_cast<int32_t>(std::ceil(r.x + r.w)));
@@ -728,6 +773,7 @@ private:
             if (x1 <= x0 || y1 <= y0) return;
             scissors[count++] = {{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
         };
+        const auto add = [&](int control) { add_rect(bounds(l, control)); };
         add(kLeftStick);
         add(kRightStick);
         for (int i = 0; i < 4; i++) add(kFaceA + i);
@@ -739,6 +785,10 @@ private:
         add(kMinus);
         add(kPlus);
         add(kMenu);
+        if (edit) {  // los marcos de grupo también necesitan su scissor
+            add_rect(group_bounds(l, kGroupFace, 16.0f));
+            add_rect(group_bounds(l, kGroupDpad, 16.0f));
+        }
         for (int i = 0; i < count; i++) {
             vkCmdSetScissor(cmd, 0, 1, &scissors[i]);
             vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -753,6 +803,7 @@ private:
     uint32_t overlay_w_ = 0, overlay_h_ = 0;
     uint32_t last_serial_ = 0;
     uint32_t last_layout_serial_ = 0, loaded_layout_serial_ = 0;
+    bool last_edit_ = false;
     LayoutConfig config_;
     VkImageLayout overlay_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     VkRenderPass render_pass_ = VK_NULL_HANDLE;
